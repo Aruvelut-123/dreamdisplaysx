@@ -163,6 +163,18 @@ jobs:
           java-version: '21'
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
+      # A 32-bit DLL can only be loaded by a 32-bit JVM. Temurin has no
+      # Windows x86 JDK 21, so the x86 smoke test uses JDK 17 while shim
+      # generation still runs on the 64-bit JDK above.
+      - name: Setup 32-bit Java (Windows x86 JNI smoke test)
+        if: matrix.ffmpeg.platform == 'windows-x86'
+        id: shim-jdk-x86
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: x86
+
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
@@ -224,6 +236,7 @@ jobs:
         env:
           FFMPEG_VER: ${{ env.FFMPEG_VER }}
           SHIM_JDK_HOME: ${{ steps.shim-jdk.outputs.path }}
+          SHIM_SMOKE_JAVA_HOME: ${{ steps.shim-jdk-x86.outputs.path }}
         run: |
           set -euo pipefail
           export OUT_DIR="$PWD/native-artifact/ffmpeg/${{ matrix.ffmpeg.key }}"

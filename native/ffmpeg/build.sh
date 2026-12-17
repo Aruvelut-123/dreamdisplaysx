@@ -482,6 +482,20 @@ if [[ "$PLATFORM" == windows-* ]]; then
   JAVA_FFMPEG="$FFMPEG_JAR"
   JAVA_SMOKE="$SCRIPT_DIR/WindowsJniSmoke.java"
   JAVA_SMOKE_DIR="$OUT_LIBDIR"
+  SMOKE_JAVA_BIN="$JAVA_BIN"
+  SMOKE_JAVAC_BIN="$JAVAC_BIN"
+  if [[ "$PLATFORM" == windows-x86 && -n "${SHIM_SMOKE_JAVA_HOME:-}" ]]; then
+    SMOKE_HOME="$SHIM_SMOKE_JAVA_HOME"
+    if command -v cygpath >/dev/null 2>&1; then
+      SMOKE_HOME="$(cygpath -u "$SMOKE_HOME")"
+    fi
+    SMOKE_JAVA_BIN="$SMOKE_HOME/bin/java.exe"
+    SMOKE_JAVAC_BIN="$SMOKE_HOME/bin/javac.exe"
+    [[ -x "$SMOKE_JAVA_BIN" && -x "$SMOKE_JAVAC_BIN" ]] || {
+      echo "ERROR: 32-bit JDK tools missing at $SMOKE_HOME" >&2
+      exit 1
+    }
+  fi
   if command -v cygpath >/dev/null 2>&1; then
     JAVA_CPP="$(cygpath -am "$JAVACPP_JAR")"
     JAVA_FFMPEG="$(cygpath -am "$FFMPEG_JAR")"
@@ -490,8 +504,8 @@ if [[ "$PLATFORM" == windows-* ]]; then
     SMOKE_CLASSES="$(cygpath -am "$SMOKE_CLASSES")"
   fi
   SMOKE_CLASSPATH="$JAVA_CPP;$JAVA_FFMPEG"
-  MSYS2_ARG_CONV_EXCL='*' "$JAVAC_BIN" -cp "$SMOKE_CLASSPATH" -d "$SMOKE_CLASSES" "$JAVA_SMOKE"
-  MSYS2_ARG_CONV_EXCL='*' "$JAVA_BIN" -cp "$SMOKE_CLASSES;$SMOKE_CLASSPATH" \
+  MSYS2_ARG_CONV_EXCL='*' "$SMOKE_JAVAC_BIN" -cp "$SMOKE_CLASSPATH" -d "$SMOKE_CLASSES" "$JAVA_SMOKE"
+  MSYS2_ARG_CONV_EXCL='*' "$SMOKE_JAVA_BIN" -cp "$SMOKE_CLASSES;$SMOKE_CLASSPATH" \
     WindowsJniSmoke "$JAVA_SMOKE_DIR"
   echo "  ✓ FFmpeg and JavaCPP JNI DLLs loaded and H.264 decoder opened"
 else
