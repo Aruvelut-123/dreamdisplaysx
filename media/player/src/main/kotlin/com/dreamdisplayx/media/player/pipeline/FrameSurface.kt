@@ -7,7 +7,7 @@ import com.dreamdisplayx.api.media.player.FrameUploaderFactory
 import com.dreamdisplayx.api.media.player.GpuTextureRef
 import com.dreamdisplayx.api.render.texture.policy.TextureUploadPolicy
 import com.dreamdisplayx.media.player.MediaPlayer
-import com.dreamdisplayx.media.player.managers.LibVlcDiagnostics
+import com.dreamdisplayx.media.player.diagnostics.MediaDiagnostics
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -28,7 +28,7 @@ internal class FrameSurface(
 
     /** Platform GPU upload sink for this channel; holds persistent upload state (e.g. a PBO ring). */
     private val uploader: FrameUploader = uploaderFactory.create()
-    /** Last wall-clock ms a slow-upload line was emitted, for the [LibVlcDiagnostics.slowFrameLog] throttle. */
+    /** Last wall-clock ms a slow-upload line was emitted, for the [MediaDiagnostics.slowFrameLog] throttle. */
     private val slowFrameLogLastMs = AtomicLong(0L)
 
     companion object {
@@ -125,7 +125,7 @@ internal class FrameSurface(
             return false
         }
         buf.rewind()
-        val start = if (LibVlcDiagnostics.slowFrameLog) System.nanoTime() else 0L
+        val start = if (MediaDiagnostics.slowFrameLog) System.nanoTime() else 0L
         try {
             val uploaded = uploader.uploadInterleaved(target, buf, pixelFormat)
             if (uploaded) {
@@ -165,7 +165,7 @@ internal class FrameSurface(
             return false
         }
         buf.rewind()
-        val start = if (LibVlcDiagnostics.slowFrameLog) System.nanoTime() else 0L
+        val start = if (MediaDiagnostics.slowFrameLog) System.nanoTime() else 0L
         try {
             val uploaded = uploader.uploadPlanar(y, u, v, buf)
             if (uploaded) {

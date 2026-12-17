@@ -3,6 +3,7 @@ package com.dreamdisplayx.media.player.ffmpeg
 import com.dreamdisplayx.api.media.model.FramePixelFormat
 import com.dreamdisplayx.api.media.player.FrameUploaderFactory
 import com.dreamdisplayx.api.media.player.GpuTextureRef
+import com.dreamdisplayx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplayx.media.player.managers.WarmTrack
 import com.dreamdisplayx.media.player.pipeline.FrameSurface
 import com.dreamdisplayx.media.player.pipeline.PlaybackClock
@@ -41,11 +42,11 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * ## 现在的完成度（不要高估）
  *
- * 这是**第一版可运行的视频通路**：起播、循环解码、把帧交给渲染、seek 重新打开、
- * 停止与释放都有实现。但几处仍是保守的简化，已在对应方法的 KDoc 里写明：
+ * 起播、循环解码、把帧交给渲染、seek 重新打开、换音轨、停止与释放都已实现。仍是保守简化的
+ * 地方：
  *  - [beginQualitySwitch] 直接复用 [start]（硬切换，没有并行预热通道）
- *  - 没有音频，因此 [currentPacingNanos] 以挂钟推进而非音频主时钟
  *  - [suspend] / [resume] 是「关掉再重开」，不保留 native 资源
+ *  - 卸载/重现用的缓存快照与 PCM 环形缓冲尚未实现（[captureVideoCacheSnapshot] 等返回 null）
  */
 internal class FfmpegSession(
     private val debugLabel: String,
@@ -325,7 +326,11 @@ internal class FfmpegSession(
         }
 
         val codec = FfmpegCodec.fromName(FfmpegDemuxer.codecName(dm.videoCodecId))
-        var selection = FfmpegCodecScheduler.selectBackend(codec, useHwAccel, noHardwareAccel = false)
+        var selection = FfmpegCodecScheduler.selectBackend(
+            codec,
+            useHwAccel,
+            noHardwareAccel = MediaDiagnostics.noHardwareAccel,
+        )
         if (selection == null) {
             logger.warn("{} no FFmpeg backend for {} — giving up", debugLabel, codec)
             dm.close()
@@ -363,6 +368,7 @@ internal class FfmpegSession(
         demuxer = dm
         solver = sv
         selection = FfmpegCodecScheduler.activeSelection ?: selection
+        com.dreamdisplayx.media.player.MediaPlayer.currentDecoder.set(selection.decoderName)
         logger.info(
             "{} started: codec={} backend={} (chain {})",
             debugLabel, codec, selection.decoderName,
@@ -786,6 +792,7 @@ internal class FfmpegSession(
             )
         }
         solver = replacement
+        com.dreamdisplayx.media.player.MediaPlayer.currentDecoder.set(next.decoderName)
         logger.info("{} decoder backend now '{}' (codec {})", debugLabel, next.decoderName, codec)
         return true
     }

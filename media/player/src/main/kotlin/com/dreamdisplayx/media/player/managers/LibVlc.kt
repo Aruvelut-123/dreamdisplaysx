@@ -1,5 +1,6 @@
 package com.dreamdisplayx.media.player.managers
 
+import com.dreamdisplayx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplayx.media.player.util.LibVlcLogRotation
 import com.dreamdisplayx.util.log.DreamLog
 import com.dreamdisplayx.util.natives.AndroidPaths
@@ -244,7 +245,7 @@ object LibVlc {
      * the media-level `:avcodec-hw` built by [configuredHwBackend] on the next start wins.
      */
     fun advanceHwBackendAfterHwFailure(recentLog: List<String>): String? {
-        if (!useHwAccel || LibVlcDiagnostics.noHardwareAccel) return null
+        if (!useHwAccel || MediaDiagnostics.noHardwareAccel) return null
         if (System.getProperty("dreamdisplayx.hwDecode") != null) return null
         if (hwBackendChain.isEmpty()) return null
         if (recentLog.none { line -> HW_FAILURE_MARKERS.any { it in line } }) return null
@@ -536,7 +537,7 @@ object LibVlc {
     private fun androidDecoderModule(): String =
         com.dreamdisplayx.media.player.util.AndroidDecoderPolicy.module(
             useHwAccel = useHwAccel,
-            noHardwareAccel = LibVlcDiagnostics.noHardwareAccel,
+            noHardwareAccel = MediaDiagnostics.noHardwareAccel,
             override = System.getProperty("dreamdisplayx.hwDecode"),
         )
 
@@ -551,7 +552,7 @@ object LibVlc {
     fun currentHwBackend(): String? {
         // Android selects a decoder module with --codec; --avcodec-hw is a desktop-only option.
         if (com.dreamdisplayx.util.OsInfo.isAndroid) return null
-        if (!useHwAccel || LibVlcDiagnostics.noHardwareAccel) return null
+        if (!useHwAccel || MediaDiagnostics.noHardwareAccel) return null
         val override = System.getProperty("dreamdisplayx.hwDecode")
         if (override != null) {
             // Empty override → explicit software decode ("none"); non-blank forces that backend.

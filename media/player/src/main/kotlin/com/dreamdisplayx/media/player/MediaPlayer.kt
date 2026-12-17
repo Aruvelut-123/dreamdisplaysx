@@ -99,6 +99,10 @@ class MediaPlayer(
          */
         val currentDecoder = AtomicReference("software")
 
+        /** FFmpeg runtime version string for the debug overlay, or `null` until the runtime is installed. */
+        val ffmpegRuntimeVersion: String?
+            get() = com.dreamdisplayx.media.player.ffmpeg.FfmpegNatives.runtimeVersion
+
         /** Max fetch retries. */
         private const val MAX_FETCH_RETRIES = 3
 
@@ -266,8 +270,10 @@ class MediaPlayer(
 
     /** Session backend for this player. Typed as the contract, not the libvlc implementation, so a
      *  second backend (the FFmpeg demux/decode pipeline) can be dropped in without touching the
-     *  ~37 call sites below. */
-    private val sessionManager: PlaybackSession = createSession()
+     *  ~37 call sites below. Replaced once by [switchToLibVlcFallback] when an FFmpeg session
+     *  cannot start. */
+    @Volatile
+    private var sessionManager: PlaybackSession = createSession()
 
     /**
      * 按配置拼出本次播放的后端编排。
@@ -280,24 +286,6 @@ class MediaPlayer(
      * 中途再切成"也出画面"需要重建 vmem 回调，那是重新打开一次媒体才能做到的事。
      */
     private fun createSession(): PlaybackSession {
-        val libVlc = {
-            LibVlcSessionManager(
-                debugLabel = debugLabel,
-                clock = clock,
-                events = events,
-                terminated = terminated,
-                getTextureSize = { host.textureWidth to host.textureHeight },
-                getStretchMode = { stretchMode },
-                onStreamEnd = ::handleStreamEnd,
-                onQualitySwitchAborted = { appliedAnyway -> handleQualitySwitchAborted(appliedAnyway) },
-                renderExecutor = env.renderExecutor,
-                uploaderFactory = env.uploaderFactory,
-                gpuYuvActive = env.config.gpuYuvActive,
-                useHwAccel = env.config.useHwAccel,
-                audioStage = audioStage,
-            )
-        }
-
         val plan = FfmpegVideoOwnership.plan(
             ffmpegRequested = env.config.ffmpegPipelineEnabled,
             isAndroid = OsInfo.isAndroid,
@@ -310,7 +298,7 @@ class MediaPlayer(
         )
         if (!plan.videoIsFfmpeg) {
             if (plan.isSplit) logger.warn("$debugLabel unsupported split plan: $plan")
-            return libVlc()
+            return createLibVlcSession()
         }
 
         if (!plan.isSplit) {
@@ -356,6 +344,52 @@ class MediaPlayer(
                 videoSinkEnabled = false,
             ),
         )
+    }
+
+    /** A full libvlc session, used both by the default plan and as the FFmpeg start-failure fallback. */
+    private fun createLibVlcSession(): LibVlcSessionManager =
+        LibVlcSessionManager(
+            debugLabel = debugLabel,
+            clock = clock,
+            events = events,
+            terminated = terminated,
+            getTextureSize = { host.textureWidth to host.textureHeight },
+            getStretchMode = { stretchMode },
+            onStreamEnd = ::handleStreamEnd,
+            onQualitySwitchAborted = { appliedAnyway -> handleQualitySwitchAborted(appliedAnyway) },
+            renderExecutor = env.renderExecutor,
+            uploaderFactory = env.uploaderFactory,
+            gpuYuvActive = env.config.gpuYuvActive,
+            useHwAccel = env.config.useHwAccel,
+            audioStage = audioStage,
+        )
+
+    /**
+     * Replaces an FFmpeg-backed session with a plain libvlc one after its [PlaybackSession.start]
+     * failed (native runtime missing, demuxer/decode chain exhausted, first-frame timeout).
+     *
+     * The failed session is torn down first so two native pipelines never own the same display.
+     * Frame sinks and the current volume are carried over because they were configured before the
+     * start attempt and the new session starts without them.
+     *
+     * @return true when the player now owns a libvlc session and the caller should retry the start
+     */
+    private fun switchToLibVlcFallback(): Boolean {
+        if (sessionManager.backendName == "libvlc") return false
+        logger.warn("$debugLabel FFmpeg session failed to start; falling back to libvlc")
+        val sinks = Triple(popoutFrameSink, previewFrameSink, ambientLightSink)
+        runCatching { sessionManager.stop() }
+        runCatching { sessionManager.cleanup() }
+        // The replacement is a brand-new session, so the FFmpeg codec scheduler must stop claiming
+        // the pipeline is in use and the fallback must not be chosen again by the next start.
+        FfmpegCodecScheduler.reset()
+        val fallback = createLibVlcSession()
+        fallback.popoutFrameSink = sinks.first
+        fallback.previewFrameSink = sinks.second
+        fallback.ambientLightSink = sinks.third
+        fallback.setVolume(volume.currentEffective())
+        sessionManager = fallback
+        return true
     }
 
     /**
@@ -437,6 +471,14 @@ class MediaPlayer(
 
     @Volatile
     private var pendingQualityRollback: QualityRollback? = null
+
+    /** Frame sinks configured before the session started, carried across a libvlc fallback. */
+    @Volatile
+    private var popoutFrameSink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)? = null
+    @Volatile
+    private var previewFrameSink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)? = null
+    @Volatile
+    private var ambientLightSink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)? = null
 
     @Volatile
     private var stretchMode = StretchMode.LETTERBOX
@@ -662,16 +704,19 @@ class MediaPlayer(
 
     /** Connects or disconnects the popout window sink. Pass null to detach. */
     fun setPopoutSink(sink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)?) {
+        popoutFrameSink = sink
         sessionManager.popoutFrameSink = sink
     }
 
     /** Connects or disconnects the display menu preview sink. Pass null to detach. */
     fun setPreviewSink(sink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)?) {
+        previewFrameSink = sink
         sessionManager.previewFrameSink = sink
     }
 
     /** Connects or disconnects the optional ambient-light sampler. Pass null to detach. */
     fun setAmbientLightSink(sink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)?) {
+        ambientLightSink = sink
         sessionManager.ambientLightSink = sink
     }
 
@@ -1121,13 +1166,17 @@ class MediaPlayer(
                 lastQuality,
             )
             if (!started) {
-                logger.error("$debugLabel Media session did not start.")
-                state.set(PlaybackState.ERROR)
-                host.mediaError = DreamMediaException.Network(
-                    "Could not start media playback.",
-                    isFatal = true,
-                )
-                return
+                if (switchToLibVlcFallback() && sessionManager.start(probedStreamSet, offsetNanos, lastQuality)) {
+                    logger.warn("$debugLabel libvlc fallback started playback.")
+                } else {
+                    logger.error("$debugLabel Media session did not start.")
+                    state.set(PlaybackState.ERROR)
+                    host.mediaError = DreamMediaException.Network(
+                        "Could not start media playback.",
+                        isFatal = true,
+                    )
+                    return
+                }
             }
         } catch (e: Exception) {
             // startStreams runs on the control executor (via safeExecute), which only guards
@@ -1135,10 +1184,14 @@ class MediaPlayer(
             // by the executor and never reach the UI. Surface it so the display shows the error
             // (red) state instead of hanging on the loading placeholder forever.
             logger.error("$debugLabel Failed to start media session: ${e.message}")
-            state.set(PlaybackState.ERROR)
-            host.mediaError = e as? DreamMediaException
-                ?: DreamMediaException.Decode(e.message ?: "failed to start media session", isFatal = true)
-            return
+            if (switchToLibVlcFallback() && runCatching { sessionManager.start(probedStreamSet, offsetNanos, lastQuality) }.getOrDefault(false)) {
+                logger.warn("$debugLabel libvlc fallback started playback after exception.")
+            } else {
+                state.set(PlaybackState.ERROR)
+                host.mediaError = e as? DreamMediaException
+                    ?: DreamMediaException.Decode(e.message ?: "failed to start media session", isFatal = true)
+                return
+            }
         }
         if (sessionManager.isPlaying) {
             state.set(PlaybackState.PLAYING)

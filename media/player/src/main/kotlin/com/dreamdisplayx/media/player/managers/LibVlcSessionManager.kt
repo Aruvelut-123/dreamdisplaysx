@@ -1,5 +1,6 @@
 package com.dreamdisplayx.media.player.managers
 
+import com.dreamdisplayx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplayx.util.log.DreamLog
 import com.dreamdisplayx.api.media.model.FramePixelFormat
 import com.dreamdisplayx.api.media.model.StretchMode
@@ -1018,7 +1019,7 @@ internal class LibVlcSessionManager(
             // Each native player gets an independent callback set and direct-buffer pool. Skippable
             // via the diagnostic switch for bisection; callback sets are retained for delayed callbacks
             // from retired Android players.
-            if (!LibVlcDiagnostics.noVideoCallback && videoSinkEnabled) {
+            if (!MediaDiagnostics.noVideoCallback && videoSinkEnabled) {
                 val callbacks = VideoCallbackSet()
                 videoCallbackSets += callbacks
                 videoCallbacksByPlayer[Pointer.nativeValue(mp)] = callbacks
@@ -1051,14 +1052,14 @@ internal class LibVlcSessionManager(
      * On desktop it only registers the audio callbacks that feed the 3D DSP + Java
      * Sound line ([LibVlcAudioOutput]); its media gets `:no-video`. No events are attached: its
      * END_REACHED (Bilibili DASH audio slaves run shorter than the video) must NOT trigger the
-     * session EOS. Skipped entirely when [LibVlcDiagnostics.noAudioCallback] is set (bisection).
+     * session EOS. Skipped entirely when [MediaDiagnostics.noAudioCallback] is set (bisection).
      * On Android no callback pipeline exists (no javax.sound): the player is created WITHOUT
      * audio callbacks so libvlc's own OpenSL ES output (instance-level `--aout=opensles`) plays
      * the DASH audio m4s directly — without it the separate audio URL on a video-only Bilibili
      * DASH m4s is never played and there is no sound at all.
      */
     private fun audioPlayer(): Pointer? = synchronized(lifecycleLock) {
-        if (LibVlcDiagnostics.noAudioCallback || stopped.get() || released.get()) return@synchronized null
+        if (MediaDiagnostics.noAudioCallback || stopped.get() || released.get()) return@synchronized null
         val existing = audioPlayer
         if (existing != null) return@synchronized existing
         try {
@@ -1527,7 +1528,7 @@ internal class LibVlcSessionManager(
      * any residual drift.
      */
     private fun scheduleInitialAvSync() {
-        if (LibVlcDiagnostics.noAutoResync) return
+        if (MediaDiagnostics.noAutoResync) return
         Thread {
             // First check well before the old 1.5s mark, then a few spaced re-checks so a slow
             // audio start converges quickly instead of waiting for the 10s auto-resync.
@@ -2037,7 +2038,7 @@ internal class LibVlcSessionManager(
             // video delivery from its audio clock, so the fix for that is on the render side, not by
             // flushing the audio line (which would only cause an audible jump).
             // The whole diagnostic + auto-resync can be disabled for bisection (-Ddreamdisplayx.noAutoResync).
-            if (!LibVlcDiagnostics.noAutoResync) {
+            if (!MediaDiagnostics.noAutoResync) {
                 val lead = audioOutput?.leadNanos()
                 if (lead != null && lead > AUTO_RESYNC_THRESHOLD_NANOS) {
                     val leadMs = lead / 1_000_000L
@@ -2295,7 +2296,7 @@ internal class LibVlcSessionManager(
                 if (parkFlag.get()) return
 
                 // Popout / preview sinks (RV32 / BGRA8888 frames). Skippable via diagnostic switch.
-                if (!LibVlcDiagnostics.noFrameSink) {
+                if (!MediaDiagnostics.noFrameSink) {
                     val sink = popoutSink ?: previewSink
                     if (sink != null) sink(spare, ew, eh, FramePixelFormat.BGRA32)
                 }
@@ -2303,7 +2304,7 @@ internal class LibVlcSessionManager(
                 ambientLightSink?.invoke(spare, ew, eh, FramePixelFormat.BGRA32)
 
                 // Publish to the GPU surface for the render thread. Skippable via diagnostic switch.
-                if (!LibVlcDiagnostics.noVideoPublish) {
+                if (!MediaDiagnostics.noVideoPublish) {
                     // Stamped with the player's current media position: this frame becomes due at that time, so the
                     // render thread can hold it back for its slot instead of showing whatever arrived last.
                     val vlcPlayer = mediaPlayer

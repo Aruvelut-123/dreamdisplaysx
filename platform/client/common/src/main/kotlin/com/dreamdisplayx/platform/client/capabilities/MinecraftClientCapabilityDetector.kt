@@ -48,7 +48,7 @@ object MinecraftClientCapabilityDetector : ClientCapabilityDetector {
             renderBackend = safeString(RenderBackend.UNKNOWN.wire) { RenderBackendCompat.backend().wire },
             shaderBackend = safeString(ShaderBackend.UNKNOWN.wire) { ShaderPackCompat.shaderBackend().wire },
             textureUploadPath = safeString(TextureUploadPath.UNKNOWN.wire) { RenderBackendCompat.textureUploadPath().wire },
-            hwAccelBackend = "libvlc",
+            hwAccelBackend = hwAccelBackendName(),
             // JavaCPP replaced by libvlc; all decode is handled by the bundled libvlc runtime
             nativeBackendAvailable = false,
             nativeRgbaFramesEnabled = false,
@@ -71,6 +71,19 @@ object MinecraftClientCapabilityDetector : ClientCapabilityDetector {
 
     /** Runs [block] and returns `0` on any exception. */
     private fun safeInt(block: () -> Int): Int = runCatching(block).getOrDefault(0)
+
+    /**
+     * The decode backend this client is actually configured to use, for the [ClientHello] capability
+     * report. Kept in sync with `FfmpegVideoOwnership.plan()`: FFmpeg only takes over when the
+     * pipeline is enabled and, on Android, hardware decoding is allowed. When the config cannot be
+     * read (early handshake, headless), report the libvlc fallback.
+     */
+    private fun hwAccelBackendName(): String = safeString("libvlc") {
+        val config = com.dreamdisplayx.platform.client.managers.ClientStateManager.config
+        val ffmpegActive = config.enableFfmpegPipeline &&
+            (!com.dreamdisplayx.util.OsInfo.isAndroid || config.useHwAccel)
+        if (ffmpegActive) "ffmpeg" else "libvlc"
+    }
 
     /** Runs [block] and returns `false` on any exception. */
     private fun safeBool(block: () -> Boolean): Boolean = runCatching(block).getOrDefault(false)

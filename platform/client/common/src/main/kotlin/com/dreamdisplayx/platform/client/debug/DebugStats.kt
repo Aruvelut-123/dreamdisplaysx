@@ -15,6 +15,10 @@ object DebugStats {
     val libvlcVersion: String
         get() = LibVlcNativesLoader.libvlcVersion ?: "unavailable"
 
+    /** FFmpeg runtime version, or `"unavailable"` when the FFmpeg pipeline has not been installed. */
+    val ffmpegVersion: String
+        get() = com.dreamdisplayx.media.player.MediaPlayer.ffmpegRuntimeVersion ?: "unavailable"
+
     /** Cached mod version. */
     val modVersion: String by lazy { GeneralUtil.getPrettyModVersion() }
 
@@ -32,6 +36,7 @@ object DebugStats {
         add("§bDream DisplaysX §a$modVersion")
         add("§7Commit: §f$commitId")
         add("§7LibVLC: §f$libvlcVersion")
+        add("§7FFmpeg: §f$ffmpegVersion")
         val screenCount = runCatching { DisplayRegistry.getScreens().size }.getOrDefault(0)
         add("Displays: $screenCount active")
         if (screenCount > 0) {

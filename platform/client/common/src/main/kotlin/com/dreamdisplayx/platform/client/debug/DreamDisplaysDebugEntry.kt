@@ -20,6 +20,9 @@ object DreamDisplaysDebugEntry : DebugScreenEntry {
     private val libvlcVersion: String
         get() = com.dreamdisplayx.media.player.util.LibVlcNativesLoader.libvlcVersion ?: "unavailable"
 
+    private val ffmpegVersion: String
+        get() = com.dreamdisplayx.media.player.MediaPlayer.ffmpegRuntimeVersion ?: "unavailable"
+
     private val modVersion: String by lazy { GeneralUtil.getPrettyModVersion() }
 
     private val commitId: String by lazy { I18n.get("dreamdisplayx.debug.commit") }
@@ -36,6 +39,7 @@ object DreamDisplaysDebugEntry : DebugScreenEntry {
         displayer.addToGroup(groupId, "§bDream DisplaysX §a$modVersion")
         displayer.addToGroup(groupId, "§7Commit: §f$commitId")
         displayer.addToGroup(groupId, "§7LibVLC: §f$libvlcVersion")
+        displayer.addToGroup(groupId, "§7FFmpeg: §f$ffmpegVersion")
         val screenCount = runCatching {
             com.dreamdisplayx.platform.client.displays.DisplayRegistry.getScreens().size
         }.getOrDefault(0)

@@ -1,15 +1,17 @@
-package com.dreamdisplayx.media.player.managers
+package com.dreamdisplayx.media.player.diagnostics
 
 /**
  * Central diagnostic switches, each toggled by a JVM system property (`-Ddreamdisplayx.<name>=true`).
  *
- * These exist purely to bisect the intermittent native heap-corruption crash (0xC0000374 /
- * 0xC0000005) on pause/resume/seek: turn off one subsystem at a time and re-test, so we can pin
- * down whether the corruption comes from the audio line, the libvlc audio/video callbacks, the
- * frame sinks (preview/popout), hardware acceleration, or libvlc itself. All default to off (normal
- * behaviour).
+ * These exist purely to bisect native playback / upload problems: turn off one subsystem at a time
+ * and re-test, so we can pin down whether a crash or a frame-rate collapse comes from the audio
+ * line, the video callbacks, the frame sinks (preview/popout), hardware acceleration, or the
+ * frame upload path. All default to off (normal behaviour).
+ *
+ * Shared by both playback backends (FFmpeg and the legacy libvlc session) and by the render-side
+ * texture uploaders, so the name is backend-neutral on purpose.
  */
-object LibVlcDiagnostics {
+object MediaDiagnostics {
 
     /** Drop all audio in [onPlay] and never open the line (no Java Sound at all). */
     val silentAudio: Boolean by lazy { prop("dreamdisplayx.silentAudio") }
@@ -29,7 +31,7 @@ object LibVlcDiagnostics {
     /** Disable the low-level frame publish into the GPU surface (video frozen, audio only). */
     val noVideoPublish: Boolean by lazy { prop("dreamdisplayx.noVideoPublish") }
 
-    /** Force the libvlc instance off (no hardware video decoding). */
+    /** Force hardware video decoding off (libvlc and the FFmpeg backend alike). */
     val noHardwareAccel: Boolean by lazy { prop("dreamdisplayx.noHardwareAccel") }
     /**
      * Never place a fence around a `PBO` upload and never wait on one.
@@ -56,7 +58,7 @@ object LibVlcDiagnostics {
      *
      * A video that pins the game at 1 FPS is either starving the render thread (big CPU resize per
      * frame) or the GPU side (upload/fence). Two numbers separate those cases immediately, which is
-     * otherwise invisible: the CPU fit runs on libvlc's callback thread and the upload on the render
+     * otherwise invisible: the CPU fit runs on the decode thread and the upload on the render
      * thread, and neither logs its duration today.
      */
     val slowFrameLog: Boolean by lazy { prop("dreamdisplayx.slowFrameLog") }

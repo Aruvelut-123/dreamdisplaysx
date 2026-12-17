@@ -99,6 +99,30 @@ internal object FfmpegNatives {
     }
 
     /**
+     * Short runtime description for the F3 debug overlay, e.g. `ffmpeg 8.1.2 (avcodec 62)`.
+     * `null` until [install] succeeded. Never touches native code unless the runtime is
+     * already installed, so it is safe to call from the render thread.
+     */
+    @Volatile
+    private var versionCache: String? = null
+
+    val runtimeVersion: String?
+        get() {
+            versionCache?.let { return it }
+            if (!installed) return null
+            val value = runCatching {
+                val avutil = org.bytedeco.ffmpeg.global.avutil.avutil_version()
+                val avcodec = org.bytedeco.ffmpeg.global.avcodec.avcodec_version()
+                "ffmpeg %d.%d.%d (avcodec %d)".format(
+                    (avutil shr 16) and 0xFF, (avutil shr 8) and 0xFF, avutil and 0xFF,
+                    (avcodec shr 16) and 0xFF,
+                )
+            }.getOrNull()
+            versionCache = value
+            return value
+        }
+
+    /**
      * Writes every shared object in [dir] into `Loader.foundLibraries`.
      *
      * The map is JavaCPP's own record of "where this library lives"; filling it

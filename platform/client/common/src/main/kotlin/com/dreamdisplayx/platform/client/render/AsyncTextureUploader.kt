@@ -9,7 +9,7 @@ import com.mojang.blaze3d.platform.GlStateManager
 import com.dreamdisplayx.api.media.sink.model.DecodedVideoFrame
 import com.dreamdisplayx.api.render.texture.model.TextureHandle
 import com.dreamdisplayx.api.render.texture.service.TextureUploaderService
-import com.dreamdisplayx.media.player.managers.LibVlcDiagnostics
+import com.dreamdisplayx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplayx.platform.client.render.AsyncTextureUploader.Companion.PBO_COUNT
 import com.dreamdisplayx.util.log.DreamLog
 import org.lwjgl.opengl.*
@@ -76,8 +76,8 @@ class AsyncTextureUploader(private val stateCache: Boolean) : TextureUploaderSer
             pboAllowed,
             virtualizedBridge,
             bridgeFingerprint,
-            LibVlcDiagnostics.noPboUpload,
-            LibVlcDiagnostics.noFenceSync,
+            MediaDiagnostics.noPboUpload,
+            MediaDiagnostics.noFenceSync,
         )
     }
 
@@ -201,7 +201,7 @@ class AsyncTextureUploader(private val stateCache: Boolean) : TextureUploaderSer
 
         texSubImage2DFromPbo(w, h, format.glFormat, 0L)
         // Guard this slot until the GPU has consumed the copy we just issued
-        slot.fence = if (LibVlcDiagnostics.noFenceSync) 0L
+        slot.fence = if (MediaDiagnostics.noFenceSync) 0L
         else GL32.glFenceSync(GL32.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
 
         // Restore default alignment (4 bytes) and unbind the buffer.
@@ -271,7 +271,7 @@ class AsyncTextureUploader(private val stateCache: Boolean) : TextureUploaderSer
         texSubImage2DFromPbo(vW, vH, glFormat, (ySize + uSize).toLong())
 
         // Guard this slot until the GPU has consumed all three plane copies
-        slot.fence = if (LibVlcDiagnostics.noFenceSync) 0L
+        slot.fence = if (MediaDiagnostics.noFenceSync) 0L
         else GL32.glFenceSync(GL32.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
 
         pixelStore(GL11.GL_UNPACK_ALIGNMENT, 4)
@@ -303,7 +303,7 @@ class AsyncTextureUploader(private val stateCache: Boolean) : TextureUploaderSer
      * a zero-cost check in the steady state; the wait only kicks in when the GPU genuinely lags.
      */
     private fun waitSlotFence(slot: Slot) {
-        if (LibVlcDiagnostics.noFenceSync || !pboAllowed) return
+        if (MediaDiagnostics.noFenceSync || !pboAllowed) return
         val fence = slot.fence
         if (fence == 0L) return
         // Cheap non-blocking poll first; only flush + wait if the GPU is actually behind
@@ -494,6 +494,6 @@ class AsyncTextureUploader(private val stateCache: Boolean) : TextureUploaderSer
          * The `-Ddreamdisplayx.noPboUpload` switch stays usable on top of the probe so a backend whose
          * fingerprint does not name itself can still be bisected by hand.
          */
-        private val bypassPbo: Boolean get() = LibVlcDiagnostics.noPboUpload || !pboAllowed
+        private val bypassPbo: Boolean get() = MediaDiagnostics.noPboUpload || !pboAllowed
     }
 }

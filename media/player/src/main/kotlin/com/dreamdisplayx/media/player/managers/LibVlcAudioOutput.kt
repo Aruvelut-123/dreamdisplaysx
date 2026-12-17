@@ -1,5 +1,6 @@
 package com.dreamdisplayx.media.player.managers
 
+import com.dreamdisplayx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplayx.util.log.DreamLog
 import com.dreamdisplayx.api.media.audio.service.AudioDspStage
 import com.dreamdisplayx.media.player.util.MediaBufferEffects
@@ -223,7 +224,7 @@ internal class LibVlcAudioOutput(
         // Silent-mode diagnostic switch: with -Ddreamdisplayx.silentAudio=true the line is never created
         // and every block is dropped here, so we can bisect whether the pause/resume heap corruption is
         // in the audio path or elsewhere (video / libvlc itself).
-        if (LibVlcDiagnostics.silentAudio) return
+        if (MediaDiagnostics.silentAudio) return
         // Track only how many frames we've written vs. how many the line has emitted; the ring-buffer
         // delta is the A/V lead (see [bufferedNanos]). We deliberately ignore `pts`: on libvlc 3.0.21
         // the custom-audio-callback pts is a system monotonic clock (~uptime) rather than media time,
@@ -451,7 +452,7 @@ internal class LibVlcAudioOutput(
      * starts; a failure here only silences audio, video keeps working.
      */
     fun openLine() {
-        if (LibVlcDiagnostics.silentAudio) return
+        if (MediaDiagnostics.silentAudio) return
         val existing = line
         if (existing != null && existing.isOpen) return
         val fmt = AudioFormat(

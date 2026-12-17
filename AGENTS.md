@@ -352,8 +352,7 @@ Three reports shared one theme: state that only ever existed on the video player
   `libvlc_media_player_stop`, `libvlc_media_player_release`, and reusing a player after media has
   been attached: `LibVlcSessionManager.stop()`/`cleanup()` pause the players instead
   (`libvlc_media_player_set_pause(p,1)`), while `start()` and the ENDED restart in `beginSeek`
-  retire the old players and bind fresh ones. `LibVlcFrameExtractor`'s scrub-session `close()`
-  pauses too. Pausing protects active teardown only; natural EOF can still exit workers. The
+  retire the old players and bind fresh ones. Pausing protects active teardown only; natural EOF can still exit workers. The
   System.load-before-JNA ordering plus explicit `CallbackThreadInitializer(true, false)` coverage
   is the JNI TLS mitigation, while paused players are still retained until process exit (players
   accumulate per session — acceptable). Desktop has no Android TLS destructor and keeps the
