@@ -423,12 +423,20 @@ if [[ "$PLATFORM" == windows-* ]]; then
     fi
     IMPORT_LIBS+=("./lib$lib.dll.a")
   done
+  # Generated JNI sources include <libavutil/...>, but the FFmpeg source root
+  # also contains a plain `version` file that shadows libc++'s <version> header
+  # on CLANGARM64. Expose only the library header trees to the compiler.
+  FFMPEG_HEADER_DIR="$WORK/ffmpeg-headers"
+  mkdir -p "$FFMPEG_HEADER_DIR"
+  for dir in libavcodec libavdevice libavfilter libavformat libavutil libswresample libswscale; do
+    (cd "$SRC_DIR" && find "$dir" -name '*.h' -exec cp --parents {} "$FFMPEG_HEADER_DIR" \;)
+  done
   compile_shim() {
     local name="$1"
     shift
     echo ">>> Building $name.dll"
     "${SHIM_CXX[@]}" -shared -O2 -std=c++17 "${SHIM_CXXFLAGS[@]}" \
-      -I"$JNI_INCLUDE" -I"$JNI_PLATFORM_INCLUDE" -I"$SHIM_HEADER_DIR" \
+      -I"$JNI_INCLUDE" -I"$JNI_PLATFORM_INCLUDE" -I"$FFMPEG_HEADER_DIR" -I"$SHIM_HEADER_DIR" \
       -o "$name.dll" "$@" -lpsapi "${SHIM_LDFLAGS[@]}"
     [[ -s "$name.dll" ]]
   }
