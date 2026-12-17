@@ -428,7 +428,7 @@ if [[ "$PLATFORM" == windows-* ]]; then
     shift
     echo ">>> Building $name.dll"
     "${SHIM_CXX[@]}" -shared -O2 -std=c++17 "${SHIM_CXXFLAGS[@]}" \
-      -I"$JNI_INCLUDE" -I"$JNI_PLATFORM_INCLUDE" -I"$SRC_DIR" -I"$SHIM_HEADER_DIR" \
+      -I"$JNI_INCLUDE" -I"$JNI_PLATFORM_INCLUDE" -I"$SHIM_HEADER_DIR" \
       -o "$name.dll" "$@" -lpsapi "${SHIM_LDFLAGS[@]}"
     [[ -s "$name.dll" ]]
   }

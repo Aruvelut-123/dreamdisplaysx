@@ -28,7 +28,12 @@ public final class WindowsJniSmoke {
             }
         }
 
-        // Force independent JavaCPP native resolution and exercise Pointer JNI.
+        // Load the standalone JavaCPP runtime before any Pointer subclass.
+        String runtime = Loader.load(BytePointer.class);
+        if (runtime == null || !Path.of(runtime).toRealPath().equals(dir.toPath().resolve("jnijavacpp.dll"))) {
+            throw new AssertionError("Unexpected JavaCPP runtime: " + runtime);
+        }
+        // Exercise Pointer JNI against that explicitly loaded runtime.
         try (var pointer = new BytePointer(1)) {
             pointer.put(0, (byte) 42);
             if (pointer.get(0) != 42) throw new AssertionError("BytePointer round trip failed");
