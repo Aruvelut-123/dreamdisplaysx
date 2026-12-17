@@ -116,7 +116,13 @@ internal object FfmpegNatives {
         for (file in files) {
             if (!file.isFile) continue
             val key = libraryKey(file.name) ?: continue
-            found[key] = arrayOf(file.toURI().toURL())
+            val urls = arrayOf(file.toURI().toURL())
+            found[key] = urls
+            // Windows presets preload the DLL stem (e.g. avutil-60), while
+            // platform.link uses the versioned key (avutil@.60).
+            if (file.name.endsWith(".dll")) {
+                found[file.name.removeSuffix(".dll")] = urls
+            }
             count++
         }
         return count

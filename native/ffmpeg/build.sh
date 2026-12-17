@@ -11,24 +11,23 @@
 #
 # Usage:
 #   build.sh <platform>
-#   FFMPEG_VER=9.0.2 build.sh android-arm64
+#   FFMPEG_VER=8.1.2 build.sh android-arm64
 #
 # Environment:
 #   OUT_DIR     output directory (default $PWD/out)
-#   FFMPEG_VER  upstream FFmpeg version (default 9.0.2)
+#   FFMPEG_VER  upstream FFmpeg version (default 8.1.2)
+#   SHIM_JDK_HOME  host JDK for Windows JNI generation (defaults to JAVA_HOME)
 #   N_JOBS      parallel make jobs (default: detected cpu count)
 #
 # Output layout (what NativesDownloader.flattenPlatformDir expects):
 #   $OUT_DIR/<os>/<arch>/*.so* | *.dylib | *.dll
 #
-# NOTE: this produces only the FFmpeg libraries. The JavaCPP JNI shims
-# (libjniavcodec.so, ...) that the Java bindings load are a separate artifact;
-# see FfmpegNatives for how the runtime directory is registered.
+# Windows also builds JavaCPP JNI DLLs against the same FFmpeg ABI.
 #
 set -euo pipefail
 
 PLATFORM="${1:-}"
-FFMPEG_VER="${FFMPEG_VER:-9.0.2}"
+FFMPEG_VER="${FFMPEG_VER:-8.1.2}"
 N_JOBS="${N_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 if [[ -z "$PLATFORM" ]]; then
@@ -36,7 +35,7 @@ if [[ -z "$PLATFORM" ]]; then
   echo "platforms:" >&2
   echo "  linux-x86_64    linux-aarch64" >&2
   echo "  macos-x86_64    macos-aarch64" >&2
-  echo "  windows-x86_64  windows-aarch64" >&2
+  echo "  windows-x86    windows-x86_64  windows-aarch64" >&2
   echo "  android-arm64   android-x86_64" >&2
   exit 2
 fi
@@ -59,20 +58,24 @@ case "$PLATFORM" in
     ;;
 esac
 
-OUT_DIR="${OUT_DIR:-$PWD/out}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$PLATFORM" == windows-* ]]; then
+  if [[ "$FFMPEG_VER" != 8.1.2 ]]; then
+    echo "ERROR: Windows JavaCPP bindings require FFmpeg 8.1.2 (got $FFMPEG_VER)" >&2
+    exit 2
+  fi
+  source "$SCRIPT_DIR/generate-windows-jni.sh"
+  resolve_shim_jdk
+fi
+
+mkdir -p "${OUT_DIR:-$PWD/out}"
+OUT_DIR="$(cd -- "${OUT_DIR:-$PWD/out}" && pwd)"
 OUT_LIBDIR="$OUT_DIR/$OS_DIR/$ARCH_DIR"
-PREFIX="$OUT_DIR/build-prefix/$OS_DIR/$ARCH_DIR"
-# Scratch space deliberately lives under OUT_DIR rather than in `mktemp -d`.
-# On MSYS2 `mktemp -d` returns a path under its own `/tmp` mount, and both
-# `curl -o` and the tar extractor failed there with
-#   Warning: Failed to open the file /tmp/tmp.XXXX/ffmpeg-8.1.2.tar.xz: No such file or directory
-#   curl: (23) client returned ERROR on write
-# OUT_DIR is a plain Windows path, so it is writable for every tool involved.
-# A fixed name (not a random one) also lets a rerun reuse the tarball.
-WORK="$OUT_DIR/.work"
-rm -rf "$WORK"
-mkdir -p "$WORK"
+# Keep scratch files under the workspace so both MSYS and native tools can
+# access them. Only the runtime directory is included in the release archive.
+WORK="$(mktemp -d "$OUT_DIR/.work.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+PREFIX="$WORK/install"
 mkdir -p "$OUT_LIBDIR" "$PREFIX"
 
 # ── Fetch and unpack the release tarball ────────────────────────────────────
@@ -220,10 +223,11 @@ case "$PLATFORM" in
       # clang links compiler-rt statically by default, so -static-libgcc is
       # neither needed nor understood here (that flag is a GCC driver option).
     else
+      CXX_TOOL="$(probe_tool "${HOST_TRIPLE}-g++" g++)"
       CONFIGURE_FLAGS+=(
         --cross-prefix="${HOST_TRIPLE}-"
         --cc="$(probe_tool "${HOST_TRIPLE}-gcc" gcc)"
-        --cxx="$(probe_tool "${HOST_TRIPLE}-g++" g++)"
+        --cxx="$CXX_TOOL"
       )
       # Static gcc runtime: a mingw-w64 build otherwise emits DLLs that need
       # libgcc_s_seh-1.dll / libwinpthread-1.dll at load time, which an end user
@@ -328,15 +332,15 @@ for t in clang clang++ gcc g++ cc; do
   fi
 done
 
-if ! ./configure "${CONFIGURE_FLAGS[@]}" > /tmp/configure.out 2>&1; then
-  tail -40 /tmp/configure.out
+if ! ./configure "${CONFIGURE_FLAGS[@]}" > "$WORK/configure.out" 2>&1; then
+  tail -40 "$WORK/configure.out"
   echo "=== ffbuild/config.log (compiler errors) ===" >&2
   grep -nE 'error|fatal|not found|cannot|unable|undefined' ffbuild/config.log 2>/dev/null | head -60 >&2 || true
   echo "=== last 60 lines of config.log ===" >&2
   tail -60 ffbuild/config.log >&2 || true
   exit 1
 fi
-tail -40 /tmp/configure.out
+tail -40 "$WORK/configure.out"
 
 echo ">>> Building with $N_JOBS job(s)"
 make -j"$N_JOBS"
@@ -360,200 +364,78 @@ if [[ "$PLATFORM" == windows-* ]]; then
   # Without them the shim link fails with "cannot find -lavcodec".
   find . -maxdepth 2 -name '*.dll.a' -exec cp -f {} "$PREFIX/lib/" \;
 
-  # ── JavaCPP JNI shim source generation (windows-x86 / windows-aarch64) ─────
-  # org.bytedeco does not publish windows-x86 / windows-aarch64 classifiers, so
-  # there is no ready-made jniavcodec.dll for these two platforms. We generate
-  # the shim sources ourselves with JavaCPP's Builder: it reads the
-  # org.bytedeco.ffmpeg.global.* classes inside ffmpeg.jar (which carry the
-  # JavaCPP annotations describing every FFmpeg function the mod needs) and
-  # emits one .cpp per library. The .cpp files are architecture-agnostic; the
-  # MSYS2 CI runner compiles them with the same mingw target triple used for
-  # FFmpeg itself, producing jniavcodec.dll … jniswscale.dll.
-  #
-  # javacpp-1.5.14.jar and ffmpeg-8.1.2-1.5.14.jar are version-pinned in
-  # natives.yml; they must match FFMPEG_VER/gradle's ffmpeg preset so the ABI
-  # (avcodec-62.dll ...) lines up exactly.
   JNI_DIR="$WORK/jni-src"
-  mkdir -p "$JNI_DIR"
-  # Jar cache lives under OUT_DIR (a real Windows path) rather than $WORK:
-  # MSYS2's /tmp is a mount inside the MSYS root and curl's writes there were
-  # observed to fail with "curl: (23) client returned ERROR on write".
-  JAR_CACHE="$OUT_DIR/.jars"
+  JAR_CACHE="$WORK/.jars"
   mkdir -p "$JAR_CACHE"
   JAVACPP_JAR="$JAR_CACHE/javacpp-1.5.14.jar"
   FFMPEG_JAR="$JAR_CACHE/ffmpeg-8.1.2-1.5.14.jar"
-  if [[ ! -s "$JAVACPP_JAR" || ! -s "$FFMPEG_JAR" ]]; then
-    echo ">>> Downloading javacpp + ffmpeg preset jars for JNI shim generation"
-    curl -fL --retry 4 --retry-all-errors --retry-delay 3 \
-      -o "$JAVACPP_JAR" "https://repo1.maven.org/maven2/org/bytedeco/javacpp/1.5.14/javacpp-1.5.14.jar"
-    curl -fL --retry 4 --retry-all-errors --retry-delay 3 \
-      -o "$FFMPEG_JAR" "https://repo1.maven.org/maven2/org/bytedeco/ffmpeg/8.1.2-1.5.14/ffmpeg-8.1.2-1.5.14.jar"
-  fi
-  ls -la "$JAR_CACHE"
-  # The JavaCPP Builder needs a JDK. On MSYS2, JAVA_HOME comes from the host as a
-  # Windows path (e.g. C:\Program Files\Eclipse Adoptium\jdk-17.x). Convert it to
-  # an MSYS2 path (/c/Program Files/...) so `java` resolves correctly.
-  JAVA_BIN=""
-  if [[ -n "${JAVA_HOME:-}" ]]; then
-    # Resolve JAVA_HOME to an MSYS2 path. cygpath handles both Windows
-    # (C:\Program Files\...) and already-POSIX (/c/Program Files/...) forms.
-    # Without it, a naive backslash/colon rewrite produces //c/... or
-    # /C:/... paths that MSYS2 cannot execute.
-    if command -v cygpath >/dev/null 2>&1; then
-      JAVA_HOME_MSYS2="$(cygpath -u "$JAVA_HOME" 2>/dev/null || echo "$JAVA_HOME")"
-    else
-      JAVA_HOME_MSYS2="$JAVA_HOME"
-      JAVA_HOME_MSYS2="${JAVA_HOME_MSYS2//\\//}"
-      if [[ "$JAVA_HOME_MSYS2" =~ ^[A-Za-z]:/ ]]; then
-        drive="${JAVA_HOME_MSYS2:0:1}"
-        drive="${drive,,}"
-        JAVA_HOME_MSYS2="/$drive/${JAVA_HOME_MSYS2:3}"
-      fi
+  FFMPEG_SOURCES="$JAR_CACHE/ffmpeg-8.1.2-1.5.14-sources.jar"
+  MAVEN=https://repo.maven.apache.org/maven2/org/bytedeco
+  fetch_jar() {
+    local path="$1" url="$2"
+    if [[ ! -s "$path" ]]; then
+      curl -fL --retry 4 --retry-all-errors -o "$path.part" "$url"
+      mv -f "$path.part" "$path"
     fi
-    JAVA_BIN="$JAVA_HOME_MSYS2/bin/java"
-  fi
-  if [[ -z "$JAVA_BIN" || ! -x "$JAVA_BIN" ]]; then
-    JAVA_BIN="$(command -v java || true)"
-  fi
-  # Last resort: scan common JDK install locations under /c.
-  if [[ -z "$JAVA_BIN" || ! -x "$JAVA_BIN" ]]; then
-    for candidate in /c/Program\ Files/Eclipse\ Adoptium/*/bin/java \
-                    /c/Program\ Files/Java/*/bin/java \
-                    /c/Program\ Files/Microsoft/jdk-*/bin/java \
-                    /c/Program\ Files/Adoptium/*/bin/java; do
-      if [[ -x "$candidate" ]]; then
-        JAVA_BIN="$candidate"
-        break
-      fi
-    done
-  fi
-  if [[ -z "$JAVA_BIN" ]]; then
-    echo "ERROR: no java found; the JNI shim generation stage needs a JDK" >&2
-    exit 1
-  fi
-  echo "    java = $JAVA_BIN"
-  #
-  # Which classes must be passed: BOTH the `global.<lib>` function bindings AND
-  # every class of the `org.bytedeco.ffmpeg.<lib>` target package. Feeding only
-  # `global.*` produces 191 symbols for avcodec where the official DLL has 919 --
-  # the missing 728 are the target-package Pointer subclasses (AVCodecContext,
-  # AVPacket, ...). The official jniavcodec.dll symbol count is reproduced
-  # exactly (avcodec 919, avutil 2183, avformat 767, avfilter 336, swscale 120,
-  # swresample 35, avdevice 75) only when both sets are passed. Those classes
-  # already exist inside ffmpeg.jar, so no C header parsing is needed (passing
-  # the `presets.*` classes instead would require the full FFmpeg source tree
-  # on the include path, plus a configure-generated libavutil/ffversion.h and
-  # upstream's log_callback.h).
-  echo ">>> Generating JavaCPP JNI shim sources for $PLATFORM"
-  SHIM_CLASSES=()
-  # The JDK's `jar` tool enumerates the jar without needing `unzip`, which the
-  # MSYS2 shell does not ship by default.
-  JAR_BIN="$(dirname "$JAVA_BIN")/jar"
-  if [[ ! -x "$JAR_BIN" ]]; then
-    JAR_BIN="$(command -v jar || true)"
-  fi
-  if [[ -z "$JAR_BIN" ]]; then
-    echo "ERROR: no jar tool found; cannot enumerate $FFMPEG_JAR" >&2
-    exit 1
-  fi
-  for lib in avcodec avdevice avfilter avformat avutil swresample swscale; do
-    SHIM_CLASSES+=("org.bytedeco.ffmpeg.global.$lib")
-    # Every non-nested class of the target package, listed straight from the jar.
-    while IFS= read -r entry; do
-      [[ -z "$entry" ]] && continue
-      SHIM_CLASSES+=("${entry%.class}")
-    done < <("$JAR_BIN" tf "$FFMPEG_JAR" \
-               | grep "^org/bytedeco/ffmpeg/$lib/" \
-               | grep '\.class$' \
-               | grep -v '\$' \
-               | sed 's#/#.#g; s#\.class$##')
-  done
-  echo "    ${#SHIM_CLASSES[@]} classes -> $JNI_DIR"
-  "$JAVA_BIN" -cp "$JAVACPP_JAR:$FFMPEG_JAR" \
-    org.bytedeco.javacpp.tools.Builder \
-    -d "$JNI_DIR" \
-    -classpath "$FFMPEG_JAR" \
-    -nocompile \
-    "${SHIM_CLASSES[@]}"
-  # Builder also emits a jnijavacpp.cpp helper; keep it alongside so the
-  # compile step can link it into each shim DLL.
-  cp -f "$JNI_DIR"/*.cpp "$PREFIX/lib/"
+  }
+  fetch_jar "$JAVACPP_JAR" "$MAVEN/javacpp/1.5.14/${JAVACPP_JAR##*/}"
+  fetch_jar "$FFMPEG_JAR" "$MAVEN/ffmpeg/8.1.2-1.5.14/${FFMPEG_JAR##*/}"
+  fetch_jar "$FFMPEG_SOURCES" "$MAVEN/ffmpeg/8.1.2-1.5.14/${FFMPEG_SOURCES##*/}"
+  JAVA_PLATFORM="$PLATFORM"
+  [[ "$PLATFORM" != windows-aarch64 ]] || JAVA_PLATFORM=windows-arm64
+  generate_windows_jni "$JAVA_PLATFORM" "$JNI_DIR" "$JAVACPP_JAR" "$FFMPEG_JAR"
 
-  # ── Compile JavaCPP JNI shim sources into DLLs ──────────────────────────────
-  # The generated .cpp files (jniavcodec.cpp ... jniswscale.cpp + jnijavacpp.cpp)
-  # must be compiled with the SAME mingw target as FFmpeg itself, and linked
-  # against the just-built avcodec-62.dll etc. in $PREFIX/lib.
-  echo ">>> Compiling JavaCPP JNI shims for $PLATFORM"
+  # Split only tool/flag strings defined by this script. Quote all file paths.
+  read -r -a SHIM_CXX <<< "$CXX_TOOL"
+  read -r -a SHIM_CXXFLAGS <<< "${EXTRA_CXXFLAGS:-}"
+  JNI_PLATFORM_INCLUDE="$JNI_INCLUDE/win32"
+  [[ -d "$JNI_PLATFORM_INCLUDE" ]] || JNI_PLATFORM_INCLUDE="$JNI_INCLUDE/linux"
   pushd "$PREFIX/lib" >/dev/null
 
-  # Reuse the exact CC/CXX/flags resolved during FFmpeg configure so ABI matches.
-  SHIM_CC="${CC_TOOL:-gcc}"
-  SHIM_CXX="${CXX_TOOL:-g++}"
-  SHIM_CXXFLAGS="${EXTRA_CXXFLAGS:-}"
+  # Extract the exact upstream log callback header with its license intact.
+  CALLBACK_HEADER=org/bytedeco/ffmpeg/include/log_callback.h
+  SHIM_HEADER_DIR="$WORK/jni-headers"
+  mkdir -p "$SHIM_HEADER_DIR"
+  (
+    cd "$SHIM_HEADER_DIR"
+    if command -v cygpath >/dev/null 2>&1; then
+      MSYS2_ARG_CONV_EXCL='*' "$JAR_BIN" xf "$(cygpath -am "$FFMPEG_SOURCES")" "$CALLBACK_HEADER"
+    else
+      "$JAR_BIN" xf "$FFMPEG_SOURCES" "$CALLBACK_HEADER"
+    fi
+    mv "$CALLBACK_HEADER" log_callback.h
+  )
 
-  # Headers: FFmpeg's own source tree + the bytedeco log_callback.h shim header
-  # (which is NOT inside ffmpeg.jar, it comes from javacpp-presets resources).
-  FFmpeg_SRC="$WORK/ffmpeg-${FFMPEG_VER}"
-  JNI_HDR="$PREFIX/lib/jni-headers"
-  mkdir -p "$JNI_HDR"
-  # log_callback.h is part of javacpp-presets ffmpeg module resources; embed it
-  # inline here so we don't depend on an extra network round-trip.
-  cat > "$JNI_HDR/log_callback.h" <<'EOF'
-/*
- * Copyright (C) 2015 Samuel Audet
- * Licensed under Apache-2.0 or GPLv2+ (Classpath exception).
- */
-#include <libavutil/log.h>
-typedef void (*LogCallback)(int level, const char* msg);
-static LogCallback logCallback;
-void log_callback(void* ptr, int level, const char* fmt, va_list vl) {
-    static int print_prefix = 1;
-    char line[1024];
-    if ((level & 0xff) > av_log_get_level()) {
-        return;
-    }
-    av_log_format_line(ptr, level, fmt, vl, line, sizeof(line), &print_prefix);
-    logCallback(level, line);
-}
-
-void setLogCallback(LogCallback lc) {
-    av_log_set_callback(log_callback);
-    logCallback = lc;
-}
-EOF
-
-  # Linker must see the FFmpeg import libraries (.dll.a) we just built.
-  # Those are named libavcodec.dll.a, libavutil.dll.a, ... (no version suffix).
-  # -Wl,--enable-auto-image-base avoids the default image base clash of 7 DLLs.
-  # -Wl,--out-implib produces the import lib for each shim (not strictly needed).
-  #
-  # -static-libgcc / -static-libstdc++ are GCC driver options. CLANGARM64 is a
-  # clang + libc++ toolchain and rejects `-static-libstdc++` outright
-  # ("argument unused during compilation"), so they are only added for the gcc
-  # branch. clang links compiler-rt statically by default anyway.
-  SHIM_LDFLAGS=()
-  if [[ "$PLATFORM" != "windows-aarch64" ]]; then
-    SHIM_LDFLAGS+=(-static-libgcc -static-libstdc++)
+  # Link the toolchain runtime statically; the FFmpeg libraries below are
+  # explicit DLL import archives and remain dynamic.
+  SHIM_LDFLAGS=(-static)
+  if [[ "$PLATFORM" == windows-x86 ]]; then
+    # Export the standard JNI names, while retaining stdcall calling convention.
+    SHIM_LDFLAGS+=(-Wl,--kill-at)
   fi
 
-  for lib in avcodec avdevice avfilter avformat avutil swresample swscale; do
-    echo "  Building jni$lib.dll ..."
-    $SHIM_CXX -shared -O2 -std=c++17 \
-      -I"$FFmpeg_SRC" \
-      -I"$JNI_HDR" \
-      $SHIM_CXXFLAGS \
-      -o "jni$lib.dll" \
-      "jni$lib.cpp" "jnijavacpp.cpp" \
-      -L. -l${lib} \
-      -Wl,--enable-auto-image-base \
-      -Wl,--out-implib,libjni$lib.dll.a \
-      "${SHIM_LDFLAGS[@]}" \
-      2>&1 | tail -3
-    if [[ ! -f "jni$lib.dll" ]]; then
-      echo "ERROR: jni$lib.dll not produced" >&2
+  FFMPEG_LIBS=(avcodec avdevice avfilter avformat avutil swresample swscale)
+  IMPORT_LIBS=()
+  for lib in "${FFMPEG_LIBS[@]}"; do
+    if [[ ! -s "lib$lib.dll.a" ]]; then
+      echo "ERROR: missing FFmpeg import library lib$lib.dll.a" >&2
       exit 1
     fi
+    IMPORT_LIBS+=("./lib$lib.dll.a")
   done
+  compile_shim() {
+    local name="$1"
+    shift
+    echo ">>> Building $name.dll"
+    "${SHIM_CXX[@]}" -shared -O2 -std=c++17 "${SHIM_CXXFLAGS[@]}" \
+      -I"$JNI_INCLUDE" -I"$JNI_PLATFORM_INCLUDE" -I"$SRC_DIR" -I"$SHIM_HEADER_DIR" \
+      -o "$name.dll" "$@" -lpsapi "${SHIM_LDFLAGS[@]}"
+    [[ -s "$name.dll" ]]
+  }
+  for lib in "${FFMPEG_LIBS[@]}"; do
+    compile_shim "jni$lib" "$JNI_DIR/jni$lib.cpp" "$JNI_DIR/jnijavacpp.cpp" "${IMPORT_LIBS[@]}"
+  done
+  compile_shim jnijavacpp "$JNI_DIR/runtime/jnijavacpp.cpp"
 
   popd >/dev/null
 else
@@ -577,15 +459,40 @@ cd "$OUT_LIBDIR"
 echo ">>> Libraries produced for $PLATFORM:"
 ls -1 | sort
 
-MISSING=0
-for lib in avcodec avformat avutil swscale swresample avfilter; do
-  if ! find . -maxdepth 1 -type f -name "*${lib}*" | grep -q .; then
-    echo "ERROR: lib${lib} missing from $OUT_LIBDIR" >&2
-    MISSING=1
+if [[ "$PLATFORM" == windows-* ]]; then
+  for dll in avcodec-62 avdevice-62 avfilter-11 avformat-62 avutil-60 swresample-6 swscale-9 \
+             jniavcodec jniavdevice jniavfilter jniavformat jniavutil jniswresample jniswscale jnijavacpp; do
+    if [[ ! -s "$dll.dll" ]]; then
+      echo "ERROR: $dll.dll missing from $OUT_LIBDIR" >&2
+      exit 1
+    fi
+  done
+
+  SMOKE_CLASSES="$WORK/smoke-classes"
+  mkdir -p "$SMOKE_CLASSES"
+  JAVA_CPP="$JAVACPP_JAR"
+  JAVA_FFMPEG="$FFMPEG_JAR"
+  JAVA_SMOKE="$SCRIPT_DIR/WindowsJniSmoke.java"
+  JAVA_SMOKE_DIR="$OUT_LIBDIR"
+  if command -v cygpath >/dev/null 2>&1; then
+    JAVA_CPP="$(cygpath -am "$JAVACPP_JAR")"
+    JAVA_FFMPEG="$(cygpath -am "$FFMPEG_JAR")"
+    JAVA_SMOKE="$(cygpath -am "$JAVA_SMOKE")"
+    JAVA_SMOKE_DIR="$(cygpath -am "$OUT_LIBDIR")"
+    SMOKE_CLASSES="$(cygpath -am "$SMOKE_CLASSES")"
   fi
-done
-if [[ $MISSING -ne 0 ]]; then
-  exit 1
+  SMOKE_CLASSPATH="$JAVA_CPP;$JAVA_FFMPEG"
+  MSYS2_ARG_CONV_EXCL='*' "$JAVAC_BIN" -cp "$SMOKE_CLASSPATH" -d "$SMOKE_CLASSES" "$JAVA_SMOKE"
+  MSYS2_ARG_CONV_EXCL='*' "$JAVA_BIN" -cp "$SMOKE_CLASSES;$SMOKE_CLASSPATH" \
+    WindowsJniSmoke "$JAVA_SMOKE_DIR"
+  echo "  ✓ FFmpeg and JavaCPP JNI DLLs loaded and H.264 decoder opened"
+else
+  for lib in avcodec avformat avutil swscale swresample avfilter; do
+    if ! compgen -G "lib${lib}.*" >/dev/null; then
+      echo "ERROR: lib${lib} missing from $OUT_LIBDIR" >&2
+      exit 1
+    fi
+  done
 fi
 
 # The Android build must actually contain the MediaCodec decoders; a silent
@@ -601,23 +508,6 @@ if [[ "$PLATFORM" == android-* ]]; then
     done
     echo "  ✓ mediacodec decoders registered"
   fi
-fi
-
-# Windows builds must also include the JavaCPP JNI shims (jniavcodec.dll etc.),
-# otherwise NativesDownloader.hasFfmpeg() will return false and the mod falls
-# back to libvlc silently.
-if [[ "$PLATFORM" == windows-* ]]; then
-  MISSING_SHIM=0
-  for shim in jniavcodec jniavdevice jniavfilter jniavformat jniavutil jniswresample jniswscale; do
-    if ! find . -maxdepth 1 -type f -name "${shim}*" | grep -q .; then
-      echo "ERROR: ${shim}.dll missing from $OUT_LIBDIR" >&2
-      MISSING_SHIM=1
-    fi
-  done
-  if [[ $MISSING_SHIM -ne 0 ]]; then
-    exit 1
-  fi
-  echo "  ✓ JavaCPP JNI shims present"
 fi
 
 echo ">>> Done: FFmpeg $FFMPEG_VER for $PLATFORM -> $OUT_LIBDIR"
