@@ -42,11 +42,11 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * ## 现在的完成度（不要高估）
  *
- * 起播、循环解码、把帧交给渲染、seek 重新打开、换音轨、停止与释放都已实现。仍是保守简化的
- * 地方：
+ * 起播、循环解码、把帧交给渲染、seek 重新打开、换音轨、卸载/重现缓存与回放→直播桥接、
+ * 停止与释放都已实现。仍是保守简化的地方：
  *  - [beginQualitySwitch] 直接复用 [start]（硬切换，没有并行预热通道）
  *  - [suspend] / [resume] 是「关掉再重开」，不保留 native 资源
- *  - 卸载/重现用的缓存快照与 PCM 环形缓冲尚未实现（[captureVideoCacheSnapshot] 等返回 null）
+ *  - 回放→直播桥接先停回放再起直播（画面不衔接），还没有并行预热通道
  */
 internal class FfmpegSession(
     private val debugLabel: String,
@@ -234,6 +234,24 @@ internal class FfmpegSession(
     @Volatile
     private var parkedPosition = -1L
 
+    // ── 卸载/重现缓存与回放→直播桥接 ─────────────────────────────────────────
+
+    /** 最近若干秒编码包的滚动窗口，[captureVideoCacheSnapshot] 从这里取可解码尾部。 */
+    private val replayRing = ReplayPacketRing(
+        ReplayPacketRing.DEFAULT_WINDOW_NANOS, ReplayPacketRing.DEFAULT_MAX_BYTES,
+    )
+
+    /** 最近几秒解码 PCM 的滚动缓冲，[captureAudioPcm] 从这里取尾部。 */
+    private val pcmRing = PcmRingBuffer(2_000_000_000L)
+
+    /** 正在回放缓存画面（尚未接上直播）。 */
+    @Volatile
+    private var replaying = false
+
+    /** 回放→直播桥接的目标位置；[Long.MAX_VALUE] 表示没有桥接在飞。 */
+    @Volatile
+    private var bridgeEdgeNanos: Long = Long.MAX_VALUE
+
     // ── 帧 sinks ────────────────────────────────────────────────────────────
 
     override var popoutFrameSink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)? = null
@@ -302,6 +320,10 @@ internal class FfmpegSession(
         stopped.set(false)
         parked.set(false)
         parkedPosition = -1L
+        replaying = false
+        bridgeEdgeNanos = Long.MAX_VALUE
+        replayRing.clear()
+        pcmRing.clear()
         firstFrameFired = false
         resetFirstFrameLatch()
         clock.reset(offsetNanos)
@@ -629,6 +651,7 @@ internal class FfmpegSession(
         val decoded = decoder.decode(pkt, size) ?: return
         out.write(decoded.bytes, decoded.bytes.size)
         audioPlayedNanos += decoded.nanos()
+        if (!replaying) pcmRing.append(decoded.bytes, decoded.bytes.size)
     }
 
     /**
@@ -703,6 +726,7 @@ internal class FfmpegSession(
                     val view = dm.packetView() ?: continue
                     val size = dm.packetSize()
                     val pts = dm.packetPtsMicros()
+                    if (!replaying) recordReplayPacket(dm, view, size, pts)
                     when (val dr = sv.decode(view, size, pts)) {
                         AndroidMediaCodecHwSolver.Result.FRAME_READY ->
                             // 用帧自己的 PTS，而不是刚送进去那个包的 PTS：B 帧重排后两者不同序，
@@ -748,6 +772,84 @@ internal class FfmpegSession(
                 }
             }
         }
+    }
+
+    /** 回放阶段：把快照包喂给解码器并交付帧，包耗尽后保持最后一帧等待直播接入。 */
+    private fun startReplayDecodeLoop(sv: AndroidMediaCodecHwSolver, content: ReplaySnapshot.Content) {
+        val thread = Thread({
+            try {
+                val packets = content.packets
+                for (p in packets) {
+                    if (stopped.get() || released.get()) return@Thread
+                    val buf = ByteBuffer.allocateDirect(p.data.size)
+                    buf.put(p.data)
+                    buf.flip()
+                    when (sv.decode(buf, p.data.size, p.ptsMicros)) {
+                        AndroidMediaCodecHwSolver.Result.FRAME_READY ->
+                            deliverFrame(sv, sv.lastFramePtsMicros)
+                        AndroidMediaCodecHwSolver.Result.ERROR -> {
+                            logger.warn("{} replay decode error: {}", debugLabel, sv.lastError)
+                            return@Thread
+                        }
+                        else -> Unit
+                    }
+                }
+                // 快照播完：保持画面，不做 EOS 上报——直播接入由 attachLiveAfterReplay 负责。
+                while (!stopped.get() && !released.get()) {
+                    try {
+                        Thread.sleep(50L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@Thread
+                    }
+                }
+            } catch (t: Throwable) {
+                logger.warn("{} replay loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
+            }
+        }, "MediaPlayer-ffmpeg-replay-$debugLabel")
+        thread.isDaemon = true
+        decodeThread = thread
+        thread.start()
+    }
+
+    /** 回放阶段的声音：把卸载时抓到的解码 PCM 直接写进输出设备。 */
+    private fun startReplayAudio(audioPcm: ByteArray?, startNanos: Long) {
+        stopAudio()
+        if (audioPcm == null || audioPcm.isEmpty()) return
+        val out = FfmpegAudioOutput(debugLabel, dspStage)
+        if (!out.hasDevice) {
+            out.close()
+            return
+        }
+        if (!out.open(startNanos)) {
+            out.close()
+            return
+        }
+        audioOutput = out
+        val thread = Thread({
+            try {
+                // write() 内部已按设备节奏分块并阻塞到写完，整块交给它即可。
+                out.write(audioPcm, audioPcm.size)
+            } catch (t: Throwable) {
+                logger.debug("{} replay audio ended: {}", debugLabel, t.message)
+            }
+        }, "MediaPlayer-ffmpeg-replay-audio-$debugLabel")
+        thread.isDaemon = true
+        audioThread = thread
+        thread.start()
+    }
+
+    /** 把一个视频包记入回放环（只保留可解码的尾部：快照从关键帧开始）。 */
+    private fun recordReplayPacket(dm: FfmpegDemuxer, view: ByteBuffer, size: Int, ptsMicros: Long) {
+        if (size <= 0) return
+        val pkt = dm.rawPacket() ?: return
+        val key = (pkt.flags() and avcodec.AV_PKT_FLAG_KEY) != 0
+        val copy = ByteArray(size)
+        val dup = view.duplicate()
+        dup.position(0)
+        dup.limit(size)
+        dup.get(copy, 0, size)
+        replayRing.add(copy, ptsMicros, key)
     }
 
     /**
@@ -975,6 +1077,10 @@ internal class FfmpegSession(
         stopPipeline(waitForThread = true)
         surface.clear()
         resetFps()
+        replaying = false
+        bridgeEdgeNanos = Long.MAX_VALUE
+        replayRing.clear()
+        pcmRing.clear()
     }
 
     override fun stopNow() {
@@ -984,6 +1090,10 @@ internal class FfmpegSession(
         stopped.set(true)
         stopPipeline(waitForThread = true)
         resetFps()
+        replaying = false
+        bridgeEdgeNanos = Long.MAX_VALUE
+        replayRing.clear()
+        pcmRing.clear()
     }
 
     override fun pauseNow() {
@@ -1201,7 +1311,8 @@ internal class FfmpegSession(
         return clock.currentTime()
     }
 
-    override fun activeBridgeEdgeNanos(): Long? = null
+    override fun activeBridgeEdgeNanos(): Long? =
+        bridgeEdgeNanos.takeIf { it != Long.MAX_VALUE }
 
     // ── 音频 ────────────────────────────────────────────────────────────────
 
@@ -1232,18 +1343,159 @@ internal class FfmpegSession(
      * 本实现还没有 PCM 环形缓冲（回放通路整体未实现），返回 null 表示「不支持」，
      * 调用方据此跳过。不要改成返回空数组：那会让上层以为「抓到了 0 字节」。
      */
-    override fun captureAudioPcm(maxNanos: Long): ByteArray? = null
+    override fun captureAudioPcm(maxNanos: Long): ByteArray? {
+        if (replaying || !pcmRing.hasData) return null
+        return pcmRing.tail(maxNanos)
+    }
 
-    // ── 回放（不支持） ──────────────────────────────────────────────────────
+    // ── 回放（卸载/重现缓存与桥接） ──────────────────────────────────────────
 
-    override fun captureVideoCacheSnapshot(): ByteArray? = null
+    override fun captureVideoCacheSnapshot(): ByteArray? {
+        if (replaying || demuxer == null) return null
+        val dm = demuxer ?: return null
+        val ringBytes = replayRing.snapshot() ?: return null
+        val codecName = FfmpegDemuxer.codecName(dm.videoCodecId)
+        if (FfmpegCodec.fromName(codecName) == FfmpegCodec.UNKNOWN) return null
+        return runCatching {
+            ReplaySnapshot.encode(
+                width = dm.videoWidth,
+                height = dm.videoHeight,
+                codecName = codecName,
+                extradata = dm.videoExtradata(),
+                ringSnapshot = ringBytes,
+            )
+        }.onFailure { logger.warn("{} capture snapshot failed: {}", debugLabel, it.message) }.getOrNull()
+    }
 
     override fun startReplayVideoOnly(
         snapshot: ByteArray?, resume: Long, positionNanos: Long, audioPcm: ByteArray?,
-    ): Boolean = false
+    ): Boolean {
+        if (released.get() || snapshot == null) return false
+        val content = ReplaySnapshot.decode(snapshot) ?: run {
+            logger.warn("{} replay snapshot malformed", debugLabel)
+            return false
+        }
+        runCatching { audioOutput?.flush() }
+        stopPipeline(waitForThread = true)
 
-    override fun attachLiveAfterReplay(streamSet: ActiveStreams, liveOffsetNanos: Long, lastQuality: Int): Boolean =
-        start(streamSet, liveOffsetNanos, lastQuality)
+        val codec = FfmpegCodec.fromName(content.codecName)
+        if (codec == FfmpegCodec.UNKNOWN) return false
+        val selection = FfmpegCodecScheduler.selectBackend(
+            codec, useHwAccel, noHardwareAccel = MediaDiagnostics.noHardwareAccel,
+        ) ?: return false
+        val sv = AndroidMediaCodecHwSolver(
+            width = content.width,
+            height = content.height,
+            decoderName = selection.decoderName,
+            kind = selection.kind,
+        )
+        if (!sv.open(content.extradata)) {
+            logger.warn("{} replay decoder open failed: {}", debugLabel, sv.lastError)
+            sv.close()
+            return false
+        }
+        solver = sv
+        stopped.set(false)
+        parked.set(false)
+        parkedPosition = -1L
+        discardBeforeMicros = Long.MIN_VALUE
+        firstFrameFired = false
+        resetFirstFrameLatch()
+        clock.reset(resume)
+        surface.clear()
+        replaying = true
+        bridgeEdgeNanos = positionNanos
+        currentOffsetNanos = resume
+        startReplayAudio(audioPcm, resume)
+        startReplayDecodeLoop(sv, content)
+        playing = true
+
+        val got = try {
+            firstFrameLatch.await(FIRST_FRAME_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!got) {
+            logger.error("{} replay first frame timeout ({}ms)", debugLabel, FIRST_FRAME_TIMEOUT_MS)
+            stopPipeline(waitForThread = true)
+            replaying = false
+            return false
+        }
+        logger.info(
+            "{} replay started at {}ns ({} packets, live edge {}ns)",
+            debugLabel, resume / 1_000_000L, content.packets.size, positionNanos / 1_000_000L,
+        )
+        return true
+    }
+
+    override fun attachLiveAfterReplay(streamSet: ActiveStreams, liveOffsetNanos: Long, lastQuality: Int): Boolean {
+        if (released.get() || !replaying) {
+            // 没有在回放：退回普通起播。
+            return start(streamSet, liveOffsetNanos, lastQuality)
+        }
+        val videoUrl = streamSet.currentVideo.url
+        if (videoUrl.isBlank()) return false
+        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(videoUrl) }.getOrElse {
+            logger.warn("{} bridge: unsafe video url: {}", debugLabel, it.message)
+            return false
+        }
+        val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
+        if (!dm.open()) {
+            logger.warn("{} bridge: live demuxer open failed: {}", debugLabel, dm.lastError)
+            dm.close()
+            return false
+        }
+        val codec = FfmpegCodec.fromName(FfmpegDemuxer.codecName(dm.videoCodecId))
+        val selection = FfmpegCodecScheduler.selectBackend(
+            codec, useHwAccel, noHardwareAccel = MediaDiagnostics.noHardwareAccel,
+        ) ?: run {
+            logger.warn("{} bridge: no backend for {}", debugLabel, codec)
+            dm.close()
+            return false
+        }
+        val sv = openSolverWithFallback(dm, codec, selection) ?: run {
+            dm.close()
+            return false
+        }
+
+        // 先停回放线程：它持有旧的 solver，替换前必须让它退出。
+        stopPipeline(waitForThread = true)
+
+        if (liveOffsetNanos > 0L) {
+            val targetMicros = liveOffsetNanos / 1_000L
+            if (dm.seekTo(targetMicros)) {
+                sv.flush()
+                discardBeforeMicros = targetMicros
+            } else {
+                logger.warn("{} bridge: live seek to {}ns failed, playing from start", debugLabel, liveOffsetNanos)
+                discardBeforeMicros = Long.MIN_VALUE
+            }
+        } else {
+            discardBeforeMicros = Long.MIN_VALUE
+        }
+
+        demuxer = dm
+        solver = sv
+        currentStreamSet = streamSet
+        currentOffsetNanos = liveOffsetNanos
+        currentQuality = lastQuality
+        playing = true
+        stopped.set(false)
+        parked.set(false)
+        // 桥接进行中：保存进度时取直播边沿，而不是回放画面的旧位置。
+        bridgeEdgeNanos = liveOffsetNanos
+        replaying = false
+
+        // 音频换回直播源（回放阶段是灌入的缓存 PCM）。
+        startAudio(resolveAudioSource(streamSet, dm, liveOffsetNanos), liveOffsetNanos)
+        startDecodeLoop()
+        logger.info(
+            "{} bridge: live attached at {}ns (replay bridge released)",
+            debugLabel, liveOffsetNanos / 1_000_000L,
+        )
+        return true
+    }
 
     // ── 拆除 ────────────────────────────────────────────────────────────────
 
@@ -1252,7 +1504,11 @@ internal class FfmpegSession(
         playing = false
         stopped.set(true)
         parked.set(false)
+        replaying = false
+        bridgeEdgeNanos = Long.MAX_VALUE
         stopPipeline(waitForThread = true)
+        replayRing.clear()
+        pcmRing.clear()
         // FrameSurface 持有 GPU 上传器，必须在渲染线程释放。
         renderExecutor.execute { surface.cleanup() }
     }
