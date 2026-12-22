@@ -43,8 +43,8 @@ import java.util.concurrent.atomic.AtomicLong
  * ## 现在的完成度（不要高估）
  *
  * 起播、循环解码、把帧交给渲染、seek 重新打开、换音轨、卸载/重现缓存与回放→直播桥接、
- * 停止与释放都已实现。仍是保守简化的地方：
- *  - [beginQualitySwitch] 直接复用 [start]（硬切换，没有并行预热通道）
+ * 停止与释放、以及质量切换的并行预热通道（[hasIncoming] \/ [updateIncomingFrame] \/ [promoteIncoming]）
+ * 都已实现。仍是保守简化的地方：
  *  - [suspend] / [resume] 是「关掉再重开」，不保留 native 资源
  *  - 回放→直播桥接先停回放再起直播（画面不衔接），还没有并行预热通道
  */
@@ -84,7 +84,58 @@ internal class FfmpegSession(
      * 与 libvlc 会话共用的上传面。像素格式固定 BGRA32：解码器已经把硬解 surface 拷回
      * 系统内存并用 `sws_scale` 打包成 BGRA，与 libvlc 的 vmem 输出落在同一条上传路径上。
      */
-    private val surface = FrameSurface(debugLabel, uploaderFactory, FramePixelFormat.BGRA32)
+    @Volatile
+    private var surface = FrameSurface(debugLabel, uploaderFactory, FramePixelFormat.BGRA32)
+
+    /**
+     * 质量切换的**预热通道**上传面。
+     *
+     * 预热通道在 live 通路继续解码/渲染的同时，用一组独立的解封装器 + 解码器 +
+     * 线程解出新分辨率的帧。它的帧只进这个 surface；渲染线程拿到第一帧后
+     * （[updateIncomingFrame] 返回 true）调用 [promoteIncoming]，两边状态立刻对调，
+     * 画面在新分辨率上无缝接管，中间不黑屏、不停顿。
+     *
+     * 只在渲染线程（[updateIncomingFrame]）与预热线程（[deliverIncomingFrame]）之间
+     * 通过 [FrameSurface] 自己的锁交互，与 live 的 [surface] 互不影响。
+     */
+    @Volatile
+    private var incomingSurface =
+        FrameSurface("$debugLabel-incoming", uploaderFactory, FramePixelFormat.BGRA32)
+
+    /** 预热通道的解封装器；null 表示没有预热在进行。 */
+    @Volatile
+    private var incomingDemuxer: FfmpegDemuxer? = null
+
+    /** 预热通道的解码器；null 表示没有预热在进行。 */
+    @Volatile
+    private var incomingSolver: AndroidMediaCodecHwSolver? = null
+
+    /** 预热通道的解码线程。 */
+    @Volatile
+    private var incomingThread: Thread? = null
+
+    /** 预热通道对应的流集合 \/ 质量档 \/ 起播偏移（提升为 live 时要接管过去）。 */
+    @Volatile
+    private var incomingStreamSet: ActiveStreams? = null
+    @Volatile
+    private var incomingQuality: Int = 0
+
+    /** 预热通道的纹理尺寸；由 [updateIncomingFrame] 采纳（渲染线程给的 pending 纹理尺寸）。 */
+    @Volatile
+    private var incomingExpectedW: Int = 0
+    @Volatile
+    private var incomingExpectedH: Int = 0
+
+    /** 预热通道是否还在运行（有 frame 在产）。[promoteIncoming] 或在启用新预热时置 false。 */
+    @Volatile
+    private var incomingActive: Boolean = false
+
+    /** 预热通道被取消 \/ 提升之后的判决位，阻止过期线程继续交付。 */
+    private val incomingAborted = AtomicBoolean(true)
+
+    /** 预热通道是否已经交付过至少一帧（决定它是否可被提升）。 */
+    @Volatile
+    private var incomingHasFrame: Boolean = false
 
     /** 渲染线程看到的纹理尺寸；由 [updateFrame] 采纳，帧发布时按它缩放。 */
     @Volatile
@@ -264,6 +315,8 @@ internal class FfmpegSession(
         // 与 libvlc 会话同样的显示时刻选择：每个待显示帧带内容 PTS，渲染线程取「当前播放
         // 位置应显示的那一帧」，而不是「最后到达的那一帧」。40ms 容差对应 25fps。
         surface.enableDisplaySync({ currentPacingNanos() }, DISPLAY_SYNC_FRAME_NS)
+        // 预热通道与 live 同一条时间轴（同一 offset 起点），用同一个时钟。
+        incomingSurface.enableDisplaySync({ currentPacingNanos() }, DISPLAY_SYNC_FRAME_NS)
     }
 
     override fun textureFilled(): Boolean = surface.textureFilled()
@@ -288,12 +341,99 @@ internal class FfmpegSession(
 
     override fun clearFrame() = surface.clear()
 
-    override fun hasIncoming(): Boolean = false // 硬切换，没有并行预热通道
-    override fun updateIncomingFrame(texture: GpuTextureRef, actualW: Int, actualH: Int): Boolean = false
+    override fun hasIncoming(): Boolean = incomingActive && incomingSolver != null && !incomingAborted.get()
+
+    override fun updateIncomingFrame(texture: GpuTextureRef, actualW: Int, actualH: Int): Boolean {
+        if (actualW != incomingExpectedW || actualH != incomingExpectedH) {
+            // 渲染线程给的 pending 纹理尺寸是权威尺寸：采纳它并丢掉按旧尺寸排队的帧，
+            // 下一帧会按新尺寸缩放（与 live 的 updateFrame 同一套约定）。
+            if (actualW > 0 && actualH > 0) {
+                incomingExpectedW = actualW
+                incomingExpectedH = actualH
+            }
+            incomingSurface.clear()
+            return false
+        }
+        return incomingSurface.updateFrame(
+            texture, actualW, actualH, incomingExpectedW, incomingExpectedH,
+        )
+    }
+
     override fun updateIncomingFramePlanar(
         y: GpuTextureRef, u: GpuTextureRef, v: GpuTextureRef, actualW: Int, actualH: Int,
-    ): Boolean = false
-    override fun promoteIncoming(): Boolean = true
+    ): Boolean = false // 本会话只产出打包 BGRA，平面通道无意义
+
+    /**
+     * 把预热好的质量通道提升为 live。
+     *
+     * 顺序：先停掉旧 live 的视频解码线程（它攥着旧 solver，不先停就会在释放后继续解码），
+     * 再把预热通道的 solver \/ demuxer \/ surface \/ 尺寸 \/ 流集合 \/ 质量档整体接管到
+     * live 字段上，然后用这对预热好的 solver \/ demuxer 起一条**正式的 live 解码循环**
+     * （[startDecodeLoop] → [decodeLoop] → [deliverFrame]，带 replayRing \/ fps 全套记账）。
+     * 预热线程本身属于「预热模式」只进 [incomingSurface]，在提升时被中止；它不能直接
+     * 转正，否则 live 的记账会缺一段。
+     *
+     * 返回 false 表示预热已经被取消（[incomingAborted]），调用方应丢弃 staged 纹理。
+     */
+    override fun promoteIncoming(): Boolean {
+        if (incomingAborted.get() || !incomingActive) return false
+        val newSolver = incomingSolver ?: return false
+        val newDemuxer = incomingDemuxer ?: return false
+
+        // 1) 停掉旧 live 的**视频**解码线程并释放它的 solver \/ demuxer。
+        //    它仍攥着旧的 native 上下文，不先停就会在释放后继续解码。
+        //    不动音频与时钟：音频持续播放，时间轴不变。
+        stopLiveVideoOnly()
+
+        // 2) 让预热线程退出（它属于「预热模式」，不能直接当成 live 的解码循环跑：
+        //    那条循环还要记 replayRing、算 fps、走 deliverFrame 的全套记账）。
+        //    它的 solver \/ demuxer 留下来给下面新开的 live 解码循环继续用。
+        incomingAborted.set(true)
+        val oldWarmThread = incomingThread
+        if (oldWarmThread != null && oldWarmThread !== Thread.currentThread()) {
+            runCatching { oldWarmThread.join(THREAD_JOIN_TIMEOUT_MS) }
+        }
+        incomingThread = null
+
+        // 3) 预热通道的 solver \/ demuxer 变成 live 的。
+        solver = newSolver
+        demuxer = newDemuxer
+        stopped.set(false)
+
+        // 4) surface 与 incomingSurface 交换引用：渲染线程此后 updateFrame 读到的就是
+        //    已经在显示新分辨率帧的那个面；旧 live 面成为备用（下一次质量切换用）。
+        val oldSurface = surface
+        surface = incomingSurface
+        incomingSurface = oldSurface
+
+        // 5) 尺寸：把预热时的 expected 交出来，避免 updateFrame 看到
+        //    「新纹理尺寸！=老 expected」再清一次队列而丢帧。
+        expectedW = incomingExpectedW
+        expectedH = incomingExpectedH
+
+        // 6) 预热阶段的 seek 丢弃下限也交过去：新 live 循环接着丢到目标时刻为止。
+        discardBeforeMicros = incomingDiscardBeforeMicros
+
+        incomingSolver = null
+        incomingDemuxer = null
+        incomingActive = false
+        incomingHasFrame = false
+        incomingExpectedW = 0
+        incomingExpectedH = 0
+
+        currentStreamSet = incomingStreamSet ?: currentStreamSet
+        currentQuality = incomingQuality
+
+        // 7) 用预热好的 solver \/ demuxer 起一条正式的 live 解码循环。
+        startDecodeLoop()
+        playing = true
+
+        logger.info(
+            "{} promoted incoming quality {} ({}x{})",
+            debugLabel, currentQuality, expectedW, expectedH,
+        )
+        return true
+    }
 
     // ── 起播 / 停止 ─────────────────────────────────────────────────────────
 
@@ -312,6 +452,7 @@ internal class FfmpegSession(
         // native 上下文，属于「关掉时偶发 SIGSEGV」的典型成因。
         // 设备里可能还有上一轮的音频，必须一起丢掉，否则起播会先播一段旧声音。
         runCatching { audioOutput?.flush() }
+        stopIncoming()
         stopPipeline(waitForThread = true)
 
         currentStreamSet = streamSet
@@ -1074,6 +1215,7 @@ internal class FfmpegSession(
     override fun stop() {
         playing = false
         stopped.set(true)
+        stopIncoming()
         stopPipeline(waitForThread = true)
         surface.clear()
         resetFps()
@@ -1088,6 +1230,7 @@ internal class FfmpegSession(
         // 否则线程会用已释放的 AVCodecContext。区别只在于不刻意清空队列。
         playing = false
         stopped.set(true)
+        stopIncoming()
         stopPipeline(waitForThread = true)
         resetFps()
         replaying = false
@@ -1099,6 +1242,7 @@ internal class FfmpegSession(
     override fun pauseNow() {
         // 没有独立的解码器暂停接口：停掉管线即可（位置已记在 clock 里）。
         playing = false
+        stopIncoming()
         stopPipeline(waitForThread = true)
     }
 
@@ -1128,6 +1272,7 @@ internal class FfmpegSession(
         // 是因为它依赖仍存活的 audioOutput 实例。
         runCatching { audioOutput?.flush() }
         val wasPlaying = isPlaying
+        stopIncoming()
         stopPipeline(waitForThread = true)
         surface.clear()
         currentStreamSet = streamSet
@@ -1141,13 +1286,259 @@ internal class FfmpegSession(
         return start(streamSet, offsetNanos, lastQuality)
     }
 
-    /** 质量切换：与 libvlc 会话一致地做硬切换（没有并行预热通道）。 */
+    /**
+     * 质量切换：**并行预热**而不是硬切。
+     *
+     * live 的解码/渲染继续跑（旧分辨率的画面不停），同时在一条独立的预热通道里
+     * 打开新流集合的解封装器 + 解码器，把新分辨率的帧放进 [incomingSurface]。
+     * 渲染线程拿到第一帧后（[hasIncoming] + [updateIncomingFrame] 成功）调用
+     * [promoteIncoming]，画面就不停顿地切到新分辨率。
+     *
+     * 预热在 live 不停的状态下启动失败（打不开源、没有可用后端）时保持 live
+     * 不变、把预热清掉；调用方看 [hasIncoming] 为 false 就知道这次切换没成。
+     * live 没在跑（已停、未起播）时退化为直接 [start]。
+     */
     override fun beginQualitySwitch(streamSet: ActiveStreams, offsetNanos: Long, lastQuality: Int) {
-        stopPipeline(waitForThread = true)
-        surface.clear()
-        val ok = start(streamSet, offsetNanos, lastQuality)
-        if (!ok) logger.warn("{} quality switch failed to restart", debugLabel)
+        if (released.get()) return
+        // 同一时刻只允许一条预热通道：被新的切换取代时，先弃掉上一条。
+        stopIncoming()
+
+        if (stopped.get() || solver == null) {
+            // live 没在跑就没有「不动画面」的必要，直接硬启动。
+            surface.clear()
+            val ok = start(streamSet, offsetNanos, lastQuality)
+            if (!ok) logger.warn("{} quality switch failed to restart", debugLabel)
+            return
+        }
+        startIncoming(streamSet, offsetNanos, lastQuality)
     }
+
+    /**
+     * 启动预热通道：打开新流集合的解封装器 → 选解码后端 → 开解码器 → 起预热线程。
+     *
+     * 任何一步失败都只放弃预热（live 保持原样、继续播旧分辨率）；调用方通过
+     * [hasIncoming] 为 false 得知「这次切换没成」。
+     */
+    private fun startIncoming(streamSet: ActiveStreams, offsetNanos: Long, lastQuality: Int) {
+        val url = streamSet.currentVideo.url
+        if (url.isBlank()) {
+            logger.warn("{} incoming: blank video url, keeping live", debugLabel)
+            return
+        }
+        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(url) }.getOrElse { error ->
+            logger.warn("{} incoming: unsafe url {}: {}", debugLabel, url, error.message)
+            return
+        }
+
+        val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
+        if (!dm.open()) {
+            logger.warn("{} incoming: demuxer open failed: {}", debugLabel, dm.lastError)
+            dm.close()
+            return
+        }
+        val codec = FfmpegCodec.fromName(FfmpegDemuxer.codecName(dm.videoCodecId))
+        val selection = FfmpegCodecScheduler.selectBackend(
+            codec, useHwAccel, noHardwareAccel = MediaDiagnostics.noHardwareAccel,
+        ) ?: run {
+            logger.warn("{} incoming: no FFmpeg backend for {}", debugLabel, codec)
+            dm.close()
+            return
+        }
+        val sv = openSolverWithFallback(dm, codec, selection) ?: run {
+            logger.warn("{} incoming: all FFmpeg backends failed for {}", debugLabel, codec)
+            dm.close()
+            return
+        }
+
+        // 与 start 相同的 seek \/ 丢弃策略：av_seek_frame 只能定位到目标之前的关键帧，
+        // 预热通道也要记住目标时刻，让 deliverIncomingFrame 丢掉到目标之间的那段。
+        if (offsetNanos > 0L) {
+            val targetMicros = offsetNanos / 1_000L
+            if (dm.seekTo(targetMicros)) {
+                sv.flush()
+                incomingDiscardBeforeMicros = targetMicros
+            } else {
+                logger.warn("{} incoming: seek to {}ns failed", debugLabel, offsetNanos)
+                incomingDiscardBeforeMicros = Long.MIN_VALUE
+            }
+        } else {
+            incomingDiscardBeforeMicros = Long.MIN_VALUE
+        }
+
+        incomingDemuxer = dm
+        incomingSolver = sv
+        incomingStreamSet = streamSet
+        incomingQuality = lastQuality
+        incomingExpectedW = 0
+        incomingExpectedH = 0
+        incomingHasFrame = false
+        incomingAborted.set(false)
+        incomingSurface.clear()
+        incomingActive = true
+
+        startIncomingDecodeLoop()
+
+        logger.info(
+            "{} incoming: warming up quality {} ({}x{} decoder {})",
+            debugLabel, lastQuality, dm.videoWidth, dm.videoHeight, sv.decoderName,
+        )
+    }
+
+    /** 预热通道的解码线程：与 [decodeLoop] 同构，但只解视频、只进 [incomingSurface]。 */
+    private fun startIncomingDecodeLoop() {
+        val thread = Thread({
+            try {
+                incomingDecodeLoop()
+            } catch (t: Throwable) {
+                logger.warn("{} incoming decode loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
+                stopIncoming()
+            }
+        }, "MediaPlayer-ffmpeg-incoming-$debugLabel")
+        thread.isDaemon = true
+        incomingThread = thread
+        thread.start()
+    }
+
+    private fun incomingDecodeLoop() {
+        val dm = incomingDemuxer ?: return
+        val sv = incomingSolver ?: return
+        while (!incomingAborted.get() && !released.get()) {
+            when (val r = dm.readPacket()) {
+                FfmpegDemuxer.Result.PACKET_READY -> {
+                    // readPacket() 的 PACKET_READY 一定属于视频流（音频会走 AUDIO_PACKET_READY）。
+                    val view = dm.packetView()
+                    val size = dm.packetSize()
+                    val pts = dm.packetPtsMicros()
+                    if (view != null) {
+                        when (sv.decode(view, size, pts)) {
+                            AndroidMediaCodecHwSolver.Result.FRAME_READY ->
+                                deliverIncomingFrame(sv, sv.lastFramePtsMicros)
+                            AndroidMediaCodecHwSolver.Result.NEED_MORE_INPUT -> Unit
+                            AndroidMediaCodecHwSolver.Result.EOF -> {
+                                logger.info("{} incoming reached EOF", debugLabel)
+                                incomingActive = false
+                                return
+                            }
+                            AndroidMediaCodecHwSolver.Result.ERROR -> {
+                                logger.warn("{} incoming decode error: {}", debugLabel, sv.lastError)
+                                incomingActive = false
+                                return
+                            }
+                            AndroidMediaCodecHwSolver.Result.NOT_OPEN -> {
+                                incomingActive = false
+                                return
+                            }
+                        }
+                    }
+                }
+                FfmpegDemuxer.Result.AUDIO_PACKET_READY -> Unit // 预热通道不出声
+                FfmpegDemuxer.Result.EOF -> {
+                    incomingActive = false
+                    return
+                }
+                FfmpegDemuxer.Result.ERROR -> {
+                    logger.warn("{} incoming demux error: {}", debugLabel, dm.lastError)
+                    incomingActive = false
+                    return
+                }
+                FfmpegDemuxer.Result.NOT_OPEN -> {
+                    incomingActive = false
+                    return
+                }
+            }
+        }
+    }
+
+    /**
+     * 预热通道的帧交付：与 [deliverFrame] 相同地缩放 \/ 拷贝，但只进 [incomingSurface]，
+     * 且不碰 live 的任何记账（replayRing、firstFrameLatch、fps 统计、外部 sink 都不动）。
+     */
+    private fun deliverIncomingFrame(sv: AndroidMediaCodecHwSolver, ptsMicros: Long) {
+        val floor = incomingDiscardBeforeMicros
+        if (floor != Long.MIN_VALUE && ptsMicros != AndroidMediaCodecHwSolver.AV_NOPTS_VALUE &&
+            ptsMicros < floor
+        ) {
+            return
+        }
+        if (floor != Long.MIN_VALUE && ptsMicros != AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
+            incomingDiscardBeforeMicros = Long.MIN_VALUE
+        }
+
+        val src = sv.outputBgra() ?: return
+        val srcW = sv.frameWidth
+        val srcH = sv.frameHeight
+        if (srcW <= 0 || srcH <= 0) return
+
+        val ew = if (incomingExpectedW > 0) incomingExpectedW else srcW
+        val eh = if (incomingExpectedH > 0) incomingExpectedH else srcH
+        val frameSize = ew * eh * 4
+
+        val spare = incomingSurface.takeOrAllocate(frameSize)
+        spare.clear()
+        try {
+            if (srcW == ew && srcH == eh) {
+                spare.put(src.duplicate().also { it.position(0).limit(srcW * srcH * 4) })
+            } else {
+                if (!scaleInto(src, srcW, srcH, spare, ew, eh)) return
+            }
+            spare.flip()
+        } catch (t: Throwable) {
+            logger.warn("{} incoming frame copy failed: {}", debugLabel, t.message)
+            return
+        }
+
+        if (incomingAborted.get()) return
+
+        val ptsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
+            FrameSurface.SHOW_NOW
+        } else {
+            ptsMicros * 1_000L
+        }
+        incomingSurface.publish(spare, frameSize, ptsNanos)
+        if (!incomingHasFrame) {
+            incomingHasFrame = true
+            logger.info("{} incoming first frame delivered {}x{}", debugLabel, ew, eh)
+        }
+    }
+
+    /** 弃掉正在进行的预热通道（不影响 live）：停线程、关 native、清面。 */
+    private fun stopIncoming() {
+        incomingAborted.set(true)
+        incomingActive = false
+        val t = incomingThread
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
+        }
+        incomingThread = null
+        runCatching { incomingSolver?.close() }
+        runCatching { incomingDemuxer?.close() }
+        incomingSolver = null
+        incomingDemuxer = null
+        incomingStreamSet = null
+        incomingQuality = 0
+        incomingExpectedW = 0
+        incomingExpectedH = 0
+        incomingHasFrame = false
+        incomingSurface.clear()
+    }
+
+    /** 只停 live 的**视频**解码线程并释放它的 solver \/ demuxer（音轨、时钟、surface 队列不动）。 */
+    private fun stopLiveVideoOnly() {
+        val t = decodeThread
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
+        }
+        decodeThread = null
+        runCatching { solver?.close() }
+        runCatching { demuxer?.close() }
+        solver = null
+        demuxer = null
+        // 不碰 audioDemuxer \/ audioDecoder \/ audioOutput：音频在质量切换中持续播放。
+    }
+
+    /** 预热通道的 seek 丢弃下限（微秒）；[Long.MIN_VALUE] 表示无下限。 */
+    @Volatile
+    private var incomingDiscardBeforeMicros = Long.MIN_VALUE
 
     /**
      * 换音轨。
@@ -1264,6 +1655,7 @@ internal class FfmpegSession(
         parkedPosition = currentPacingNanos()
         parked.set(true)
         playing = false
+        stopIncoming()
         stopPipeline(waitForThread = true)
         surface.clear()
         resetFps()
@@ -1376,6 +1768,7 @@ internal class FfmpegSession(
             return false
         }
         runCatching { audioOutput?.flush() }
+        stopIncoming()
         stopPipeline(waitForThread = true)
 
         val codec = FfmpegCodec.fromName(content.codecName)
@@ -1460,6 +1853,7 @@ internal class FfmpegSession(
         }
 
         // 先停回放线程：它持有旧的 solver，替换前必须让它退出。
+        stopIncoming()
         stopPipeline(waitForThread = true)
 
         if (liveOffsetNanos > 0L) {
@@ -1506,11 +1900,16 @@ internal class FfmpegSession(
         parked.set(false)
         replaying = false
         bridgeEdgeNanos = Long.MAX_VALUE
+        stopIncoming()
         stopPipeline(waitForThread = true)
         replayRing.clear()
         pcmRing.clear()
         // FrameSurface 持有 GPU 上传器，必须在渲染线程释放。
-        renderExecutor.execute { surface.cleanup() }
+        renderExecutor.execute {
+            surface.cleanup()
+            // 质量切换会交换 live 与 incoming 两个上传面的引用，所以两个都要释放。
+            incomingSurface.cleanup()
+        }
     }
 
     private companion object {
