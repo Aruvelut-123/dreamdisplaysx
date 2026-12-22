@@ -2,7 +2,7 @@
 [![许可证](https://img.shields.io/github/license/Aruvelut-123/dreamdisplaysx)](https://github.com/Aruvelut-123/dreamdisplaysx/blob/main/LICENSE)
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplayx/icon.png" alt="Dream DisplaysX" width="180">
+  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplaysx/icon.png" alt="Dream DisplaysX" width="180">
 </div>
 
 # 在 Minecraft 中播放视频
@@ -66,11 +66,11 @@ Paper 是跨版本单插件，一个 jar 覆盖 1.21.1 – 26.3；Velocity 与 B
 
 从[最新版本](https://github.com/Aruvelut-123/dreamdisplaysx/releases/latest)下载与加载器和 Minecraft 版本对应的 jar：
 
-- `dreamdisplayx-fabric-<mc>-<version>.jar` — Fabric / Quilt 客户端或服务器
-- `dreamdisplayx-forge-<mc>-<version>.jar` — Forge 客户端或服务器（1.18.2 – 1.20.1）
-- `dreamdisplayx-neoforge-<mc>-<version>.jar` — NeoForge 客户端或服务器（1.21.1+）
-- `dreamdisplayx-paper-<version>.jar` — Paper 插件
-- `dreamdisplayx-velocity-<version>.jar` / `dreamdisplayx-bungeecord-<version>.jar` — 代理插件
+- `dreamdisplaysx-fabric-<mc>-<version>.jar` — Fabric / Quilt 客户端或服务器
+- `dreamdisplaysx-forge-<mc>-<version>.jar` — Forge 客户端或服务器（1.18.2 – 1.20.1）
+- `dreamdisplaysx-neoforge-<mc>-<version>.jar` — NeoForge 客户端或服务器（1.21.1+）
+- `dreamdisplaysx-paper-<version>.jar` — Paper 插件
+- `dreamdisplaysx-velocity-<version>.jar` / `dreamdisplaysx-bungeecord-<version>.jar` — 代理插件
 
 客户端把 jar 放进 `mods` 文件夹，服务器安装匹配的 mod 或插件即可。
 
@@ -113,7 +113,7 @@ Paper 是跨版本单插件，一个 jar 覆盖 1.21.1 – 26.3；Velocity 与 B
 # Android（PojavLauncher / FCL / Zalith）
 
 - 支持 ARM64 和 x86_64 启动器，音频走 OpenSL ES
-- 默认 libvlc 软件 `avcodec` 解码；可用 `-Ddreamdisplayx.hwDecode=<module>` 启用启动器的 MediaCodec 桥接
+- 默认 libvlc 软件 `avcodec` 解码；可用 `-Ddreamdisplaysx.hwDecode=<module>` 启用启动器的 MediaCodec 桥接
 - MobileGlues 会自动限制解码线程数并绕开可能黑帧的直接 PBO 上传
 - 字幕与弹幕在提供 Cacio/AWT 的启动器上加载系统 CJK 字体，缺少 AWT 时安全降级
 
@@ -142,7 +142,7 @@ Android 渲染后端。libvlc 是一个「解封装 + 解码 + 渲染 + 音频�
 | 会话契约 `PlaybackSession` | ✅ 已完成 | 把原先硬编码在 `MediaPlayer` 里的 37 个调用点抽成接口，`LibVlcSessionManager` 是第一个实现（`backendName = "libvlc"`） |
 | 解封装 `FfmpegDemuxer` | ✅ 已完成 | `avformat_open_input` + `av_read_frame`，自动丢弃音视频以外的包 |
 | 解码 `AndroidMediaCodecHwSolver` | ✅ 已完成 | FFmpeg `h264_mediacodec` / `hevc_mediacodec`，输出打包 BGRA；可按 `hardware` 分派像素格式并降级到软解 |
-| 硬解后端选择 `FfmpegHwBackendPolicy` | ✅ 已完成 | 候选链 + 逐级降级 + `-Ddreamdisplayx.hwDecode` 覆盖；纯 JVM，16 个单测覆盖。Android 链 `<codec>_mediacodec → 软解`，桌面链按 `cuvid/qsv/vaapi/videotoolbox → 软解` 排列 |
+| 硬解后端选择 `FfmpegHwBackendPolicy` | ✅ 已完成 | 候选链 + 逐级降级 + `-Ddreamdisplaysx.hwDecode` 覆盖；纯 JVM，16 个单测覆盖。Android 链 `<codec>_mediacodec → 软解`，桌面链按 `cuvid/qsv/vaapi/videotoolbox → 软解` 排列 |
 | `FfmpegSession` 实现 | ✅ 已完成 | 把解封装、解码、PCM 音频输出串成「解封装 → 解码 → 发布帧」的会话，桌面与 Android 共用 |
 | 桌面端 FFmpeg 解码 | ✅ 已完成 | 桌面走独立硬解解码器（NVDEC / QSV / VA-API / VideoToolbox），再降级到软件解码 |
 | 音频迁出 libvlc | 🟡 桌面已完成 | 桌面用 Java Sound `SourceDataLine` 输出 PCM；Android 的 `AudioTrack` 通路尚未接线，仍由 libvlc 承担 |
@@ -201,7 +201,7 @@ cd dreamdisplaysx
 ./gradlew :platform:client:fabric:build :platform:client:neoforge:build
 ```
 
-项目使用 [Stonecutter](https://github.com/kikugie/stonecutter) 构建多版本，版本属性在 `versions.json`，当前版本在 `versions/active.txt`。libvlc 与 SQLite 原生文件由 CI 构建，首次启动时下载到 `./dreamdisplayx/natives/<os>/<arch>/`，不打包进 jar。
+项目使用 [Stonecutter](https://github.com/kikugie/stonecutter) 构建多版本，版本属性在 `versions.json`，当前版本在 `versions/active.txt`。libvlc 与 SQLite 原生文件由 CI 构建，首次启动时下载到 `./dreamdisplaysx/natives/<os>/<arch>/`，不打包进 jar。
 
 # 免责声明
 

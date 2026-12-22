@@ -390,7 +390,7 @@ jobs:
           grep '^version' gradle.properties
 
       # Inject the commit hash into the client lang files before building. The
-      # F3 debug overlay reads dreamdisplayx.debug.commit from the lang table,
+      # F3 debug overlay reads dreamdisplaysx.debug.commit from the lang table,
       # so the placeholder (written as "unknown") becomes the real short hash
       # in the packed resources. Gradle's processResources expand cannot be
       # relied on (it silently skips resources outside the module's own source
@@ -402,7 +402,7 @@ jobs:
           COMMIT="${GITHUB_SHA:0:8}"
           echo "Injecting commit $COMMIT into client lang files"
           python scripts/inject_commit_hash.py "$COMMIT"
-          grep 'dreamdisplayx.debug.commit' platform/resources/src/main/resources/assets/dreamdisplayx/lang/client/en_us.json
+          grep 'dreamdisplaysx.debug.commit' platform/resources/src/main/resources/assets/dreamdisplaysx/lang/client/en_us.json
 
       - name: Inject natives release tag into manifest
         env:
@@ -412,7 +412,7 @@ jobs:
           import json, os
           tag = os.environ["NATIVES_TAG"].strip()
           repo = os.environ.get("GITHUB_REPOSITORY", "")
-          path = "media/player/src/main/resources/dreamdisplayx/natives-manifest.json"
+          path = "media/player/src/main/resources/dreamdisplaysx/natives-manifest.json"
           with open(path, encoding="utf-8") as f:
               data = json.load(f)
           data["release_base"] = f"https://github.com/{repo}/releases/download/{tag}"
@@ -475,9 +475,9 @@ jobs:
           mkdir -p artifacts
           # The Paper jar is cross-version and the proxy plugins are loader-independent; they are
           # built only in the paper_build_version job and uploaded as their own artifact below.
-          cp build/libs/dreamdisplayx-fabric-*.jar artifacts/ 2>/dev/null || true
-          cp build/libs/dreamdisplayx-neoforge-*.jar artifacts/ 2>/dev/null || true
-          cp build/libs/dreamdisplayx-forge-*.jar artifacts/ 2>/dev/null || true
+          cp build/libs/dreamdisplaysx-fabric-*.jar artifacts/ 2>/dev/null || true
+          cp build/libs/dreamdisplaysx-neoforge-*.jar artifacts/ 2>/dev/null || true
+          cp build/libs/dreamdisplaysx-forge-*.jar artifacts/ 2>/dev/null || true
 
       # Paper is one cross-version jar (1.21.1 through 26.x, dispatched at runtime) and the proxy
       # plugins are loader-independent, so they are built once in the paper_build_version job. Ship
@@ -488,9 +488,9 @@ jobs:
         with:
           name: platform-jars
           path: |
-            build/libs/dreamdisplayx-paper-*.jar
-            build/libs/dreamdisplayx-velocity-*.jar
-            build/libs/dreamdisplayx-bungeecord-*.jar
+            build/libs/dreamdisplaysx-paper-*.jar
+            build/libs/dreamdisplaysx-velocity-*.jar
+            build/libs/dreamdisplaysx-bungeecord-*.jar
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

@@ -472,7 +472,7 @@ Based on Dream Displays [`86ba1b61`](https://github.com/arnodoelinger/dreamdispl
   is rebuilt with matching JNI symbols, so singleplayer / integrated servers that force SQLite start without 
   crashing.
 - **Flashback replay compat** 閳?a Flashback replay server is detected (by world path) and skips opening its 
-  SQLite database, so replaying / exporting no longer leaves `dreamdisplayx.db` locked and Flashback can clean 
+  SQLite database, so replaying / exporting no longer leaves `dreamdisplaysx.db` locked and Flashback can clean 
   up its temp folder without errors.
 
 ## Server
@@ -486,7 +486,7 @@ Based on Dream Displays [`86ba1b61`](https://github.com/arnodoelinger/dreamdispl
 
 - Bilibili QR poll now reads the result `code` from the top level of the response, so `86038` (expired) and 
   `86090` (scanned) are classified correctly instead of being treated as pending.
-- Flashback replay servers now skip the SQLite / credential init entirely, so no `dreamdisplayx.db` is ever 
+- Flashback replay servers now skip the SQLite / credential init entirely, so no `dreamdisplaysx.db` is ever 
   opened on a replay world.
 
 # 1.9.3.2 Release
@@ -616,7 +616,7 @@ Based on Dream Displays 1.9.3 (https://github.com/arnodoelinger/dreamdisplays).
 - **Global Bilibili login**: OP-only `/display login` / `/display logout` commands;
   broadcasts `PlatformCredentials` to all online v2 clients.
 - **Cross-server credential sync**: SQLite/MySQL via `SqlCredentialSyncBackend`.
-- **LuckPerms support**: `dreamdisplayx.login` and `dreamdisplayx.logout` nodes (default OP).
+- **LuckPerms support**: `dreamdisplaysx.login` and `dreamdisplaysx.logout` nodes (default OP).
 
 # 1.9.5 Release
 

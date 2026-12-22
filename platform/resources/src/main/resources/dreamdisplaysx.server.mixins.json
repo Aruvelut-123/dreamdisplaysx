@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.dreamdisplaysx.platform.server.mixins",
+  "compatibilityLevel": "JAVA_${javaVersion}",
+  "mixins": [
+    "ExplosionProtectionMixin",
+    "PistonProtectionMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

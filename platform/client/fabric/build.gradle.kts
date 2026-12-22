@@ -7,9 +7,9 @@ plugins {
     id("net.fabricmc.fabric-loom") apply false
     id("net.fabricmc.fabric-loom-remap") apply false
     id("maven-publish")
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.native-resources")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.native-resources")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.platformweaver)
 }
 
@@ -64,9 +64,9 @@ sourceSets.main {
     kotlin.srcDir(project(":platform:server").layout.buildDirectory.dir("generated/chisel/main/kotlin"))
     // Translations live once in :platform:resources and are pulled in here instead of being duplicated per platform.
     // The lang/client/ split is source-tree organization only; vanilla's language system requires the actual
-    // jar to have client lang files directly under assets/dreamdisplayx/lang/, so processResources flattens it back.
+    // jar to have client lang files directly under assets/dreamdisplaysx/lang/, so processResources flattens it back.
     resources.srcDir(project(":platform:resources").file("src/main/resources"))
-    resources.exclude("assets/dreamdisplayx/lang/client/**")
+    resources.exclude("assets/dreamdisplaysx/lang/client/**")
 }
 
 platformweaver {
@@ -82,9 +82,9 @@ tasks.matching { it.name == "sourcesJar" }.configureEach {
     dependsOn(":platform:server:chiselSource")
 }
 
-val sourceClassTweaker = project(":platform:client:common").file("src/main/resources/dreamdisplayx.classtweaker")
+val sourceClassTweaker = project(":platform:client:common").file("src/main/resources/dreamdisplaysx.classtweaker")
 val classTweakerNamespace = if (isLegacyObfuscated) "named" else "official"
-val generatedClassTweaker = layout.buildDirectory.file("generated/classtweaker/dreamdisplayx.classtweaker").get().asFile
+val generatedClassTweaker = layout.buildDirectory.file("generated/classtweaker/dreamdisplaysx.classtweaker").get().asFile
 run {
     val rewritten = sourceClassTweaker.readText().lineSequence().joinToString("\n") { line ->
         if (line.startsWith("classTweaker v1 ")) "classTweaker v1 $classTweakerNamespace" else line
@@ -195,8 +195,8 @@ dependencies {
 
 tasks.processResources {
     from(generatedClassTweaker)
-    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplayx/lang/client")) {
-        into("assets/dreamdisplayx/lang")
+    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplaysx/lang/client")) {
+        into("assets/dreamdisplaysx/lang")
     }
     val projectVersion = project.version.toString()
     val fabricMcVer = scVersion("fabric.minecraft.dependency")
@@ -210,10 +210,10 @@ tasks.processResources {
     filesMatching("quilt.mod.json") {
         expand(mapOf("version" to projectVersion, "minecraftVersion" to fabricMcVer, "javaVersion" to javaVersion))
     }
-    filesMatching(listOf("dreamdisplayx.mixins.json", "dreamdisplayx.server.mixins.json")) {
+    filesMatching(listOf("dreamdisplaysx.mixins.json", "dreamdisplaysx.server.mixins.json")) {
         expand(mapOf("javaVersion" to javaVersion))
     }
-    filesMatching("assets/dreamdisplayx/version.txt") {
+    filesMatching("assets/dreamdisplaysx/version.txt") {
         expand(mapOf("version" to projectVersion))
     }
 }
@@ -229,7 +229,7 @@ tasks.findByName("validateAccessWidener")?.enabled = false
 
 tasks.shadowJar {
     configurations = listOf(project.configurations.getByName("shadow"))
-    archiveBaseName.set("dreamdisplayx-fabric")
+    archiveBaseName.set("dreamdisplaysx-fabric")
     archiveVersion.set("$activeStonecutterVersion-${rootProject.version}")
     if (isLegacyObfuscated) {
         archiveClassifier.set("dev-shadow")
@@ -238,7 +238,7 @@ tasks.shadowJar {
     includeDreamDisplaysXSharedContents()
     relocateDreamDisplaysXSharedPackages()
     if (scVersions.getOrNull("joml.version") != null) {
-        relocate("org.joml", "com.dreamdisplayx.libs.org.joml")
+        relocate("org.joml", "com.dreamdisplaysx.libs.org.joml")
     }
     excludeDreamDisplaysXSqliteNativeExtras()
 }
@@ -250,7 +250,7 @@ if (isLegacyObfuscated) {
         dependsOn(tasks.shadowJar)
         inputFile.set(tasks.shadowJar.flatMap { it.archiveFile })
         addNestedDependencies.set(false)
-        archiveBaseName.set("dreamdisplayx-fabric")
+        archiveBaseName.set("dreamdisplaysx-fabric")
         archiveVersion.set("$activeStonecutterVersion-${rootProject.version}")
         archiveClassifier.set("")
         destinationDirectory.set(rootProject.layout.buildDirectory.dir("libs"))

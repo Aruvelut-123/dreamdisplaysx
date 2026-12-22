@@ -13,8 +13,8 @@ val nativePlatformKeys = listOf(
 )
 
 val nativeLibraryBaseNames = listOf(
-    "dreamdisplayx_native",
-    "dreamdisplayx_lav",
+    "dreamdisplaysx_native",
+    "dreamdisplaysx_lav",
 )
 
 fun nativeLibraryName(platformKey: String, baseName: String): String = when {

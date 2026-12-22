@@ -2,7 +2,7 @@
 # Windows build-time utility only: clients do not need System.Drawing, AWT or installed fonts.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
-$target = Join-Path $PSScriptRoot '../platform/resources/src/main/resources/assets/dreamdisplayx/textures/gui'
+$target = Join-Path $PSScriptRoot '../platform/resources/src/main/resources/assets/dreamdisplaysx/textures/gui'
 $target = [System.IO.Path]::GetFullPath($target)
 $font = [System.Drawing.Font]::new('Segoe UI Semibold', 72, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
 if ($font.Name -ne 'Segoe UI Semibold') { throw 'Install Segoe UI Semibold before regenerating the atlas.' }

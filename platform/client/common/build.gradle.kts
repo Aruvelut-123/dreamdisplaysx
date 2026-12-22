@@ -3,7 +3,7 @@ import support.stonecutter.StonecutterVersions
 plugins {
     id("net.neoforged.moddev") apply false
     id("net.neoforged.moddev.legacyforge") apply false
-    id("dreamdisplayx.kotlin-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
 }
 
 repositories {

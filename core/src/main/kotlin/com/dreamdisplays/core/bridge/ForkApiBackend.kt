@@ -20,15 +20,15 @@ import com.dreamdisplays.api.media.source.ResolvedMedia as CompatResolvedMedia
 import com.dreamdisplays.api.platform.identity.Platform as CompatPlatform
 import com.dreamdisplays.api.watchparty.WatchPartyService
 import com.dreamdisplays.api.watchparty.WatchPartySession
-import com.dreamdisplayx.api.display.service.DisplayService
-import com.dreamdisplayx.api.media.search.service.MediaSearchService as XMediaSearchService
-import com.dreamdisplayx.api.media.source.model.MediaSource as XMediaSource
-import com.dreamdisplayx.api.media.source.model.ResolvedMedia as XResolvedMedia
-import com.dreamdisplayx.api.media.source.service.MediaResolverRegistry as XMediaResolverRegistry
-import com.dreamdisplayx.api.media.source.service.MediaResolverService as XMediaResolverService
-import com.dreamdisplayx.api.platform.identity.Platform as XPlatform
-import com.dreamdisplayx.api.playback.service.PlaybackService
-import com.dreamdisplayx.api.watchparty.service.WatchPartyService as XWatchPartyService
+import com.dreamdisplaysx.api.display.service.DisplayService
+import com.dreamdisplaysx.api.media.search.service.MediaSearchService as XMediaSearchService
+import com.dreamdisplaysx.api.media.source.model.MediaSource as XMediaSource
+import com.dreamdisplaysx.api.media.source.model.ResolvedMedia as XResolvedMedia
+import com.dreamdisplaysx.api.media.source.service.MediaResolverRegistry as XMediaResolverRegistry
+import com.dreamdisplaysx.api.media.source.service.MediaResolverService as XMediaResolverService
+import com.dreamdisplaysx.api.platform.identity.Platform as XPlatform
+import com.dreamdisplaysx.api.playback.service.PlaybackService
+import com.dreamdisplaysx.api.watchparty.service.WatchPartyService as XWatchPartyService
 import org.slf4j.LoggerFactory
 
 /**

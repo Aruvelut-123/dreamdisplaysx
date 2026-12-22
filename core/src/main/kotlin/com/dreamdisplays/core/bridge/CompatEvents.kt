@@ -5,9 +5,9 @@ import com.dreamdisplays.api.Displays
 import com.dreamdisplays.api.Session
 import com.dreamdisplays.api.display.event.Events
 import com.dreamdisplays.api.display.model.property.DisplayId as CompatDisplayId
-import com.dreamdisplayx.api.display.event.DisplayEvent as XDisplayEvent
-import com.dreamdisplayx.api.display.service.DisplayService
-import com.dreamdisplayx.api.playback.service.PlaybackService
+import com.dreamdisplaysx.api.display.event.DisplayEvent as XDisplayEvent
+import com.dreamdisplaysx.api.display.service.DisplayService
+import com.dreamdisplaysx.api.playback.service.PlaybackService
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.function.Consumer
 

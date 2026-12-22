@@ -7,7 +7,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
-private val sqliteLogger = Logging.getLogger("dreamdisplayx.sqlite-natives")
+private val sqliteLogger = Logging.getLogger("dreamdisplaysx.sqlite-natives")
 
 /**
  * Maps a native platform OS name (e.g. `Windows`) to the sqlite-jdbc native resource sub-path.
@@ -25,7 +25,7 @@ private fun sqliteNativeSubPath(osName: String, arch: String): String? = when {
 
 /**
  * Replaces the bundled (stock, original-symbol) sqlite-jdbc native binaries inside the shadow jar
- * with the CI-rebuilt ones that expose `Java_com_dreamdisplayx_libs_org_sqlite_core_NativeDB_`
+ * with the CI-rebuilt ones that expose `Java_com_dreamdisplaysx_libs_org_sqlite_core_NativeDB_`
  * JNI symbols matching the relocated class. The native resources must stay at their original
  * `org/sqlite/native/...` path (which `SQLiteJDBCLoader` hard-codes and shadow does not relocate).
  *
@@ -60,9 +60,9 @@ fun ShadowJar.includeRebuiltSqliteNatives(nativeBundleDir: File) {
             archDir.listFiles()?.filter { it.isFile }?.forEach { lib ->
                 // The native resources must live under the RELOCATED org.sqlite package so that the
                 // relocated SQLiteJDBCLoader's getNativeLibResourcePath() (which is derived from the
-                // SQLiteJDBCLoader class package, now com.dreamdisplayx.libs.org.sqlite) can find them:
-                //   /com/dreamdisplayx/libs/org/sqlite/native/<os>/<arch>/<lib>
-                replacements["com/dreamdisplayx/libs/org/sqlite/native/$subPath/${lib.name}"] = lib
+                // SQLiteJDBCLoader class package, now com.dreamdisplaysx.libs.org.sqlite) can find them:
+                //   /com/dreamdisplaysx/libs/org/sqlite/native/<os>/<arch>/<lib>
+                replacements["com/dreamdisplaysx/libs/org/sqlite/native/$subPath/${lib.name}"] = lib
             }
         }
     }

@@ -12,14 +12,14 @@ import com.dreamdisplays.api.display.model.property.DisplayState as CompatDispla
 import com.dreamdisplays.api.display.model.settings.DisplaySettings as CompatDisplaySettings
 import com.dreamdisplays.api.media.model.VideoQuality as CompatVideoQuality
 import com.dreamdisplays.api.playback.model.PlaybackMode as CompatPlaybackMode
-import com.dreamdisplayx.api.display.model.Display as XDisplay
-import com.dreamdisplayx.api.display.model.property.DisplayId as XDisplayId
-import com.dreamdisplayx.api.display.service.DisplayService
-import com.dreamdisplayx.api.playback.service.PlaybackService
+import com.dreamdisplaysx.api.display.model.Display as XDisplay
+import com.dreamdisplaysx.api.display.model.property.DisplayId as XDisplayId
+import com.dreamdisplaysx.api.display.service.DisplayService
+import com.dreamdisplaysx.api.playback.service.PlaybackService
 import java.util.function.Consumer
 
 /**
- * Adapts a fork display (`com.dreamdisplayx.api.display.model.Display`, a snapshot data class plus separate
+ * Adapts a fork display (`com.dreamdisplaysx.api.display.model.Display`, a snapshot data class plus separate
  * command ports) to the upstream `com.dreamdisplays.api.Display` interface that addons were compiled against.
  *
  * The adapter holds no state of its own: every read re-queries [service], so an addon that keeps a `Display`

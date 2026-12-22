@@ -31,7 +31,7 @@
 | Paper | — | `platform/server/.../PaperServer.kt` |
 
 ### Protocol
-- v2/v3 protocol: V2 keeps the single `Envelope` (type id + protobuf bytes) over `dreamdisplayx:v2`; V3 adds the explicit-generation, batch-capable `V3Envelope` over `dreamdisplayx:v3` and automatically falls back to V2. Legacy V1 traffic is detected and reported in chat, but never handled. `ProtocolRouter` is the client routing seam.
+- v2/v3 protocol: V2 keeps the single `Envelope` (type id + protobuf bytes) over `dreamdisplaysx:v2`; V3 adds the explicit-generation, batch-capable `V3Envelope` over `dreamdisplaysx:v3` and automatically falls back to V2. Legacy V1 traffic is detected and reported in chat, but never handled. `ProtocolRouter` is the client routing seam.
 - `PacketType.kt` — append-only enum, never reuse ids
 - `PacketRegistry.kt` — register all packet serializers
 - Client→Server packets: `ClientHello`, `PlaybackCommand`, `SetVideo`, etc.
@@ -39,7 +39,7 @@
 
 ### Series Configuration
 - Server config: `config.toml` (TOML format)
-- Client config: `config/dreamdisplayx/config.toml` (legacy `config.yml` migrates once)
+- Client config: `config/dreamdisplaysx/config.toml` (legacy `config.yml` migrates once)
 - Client display settings: `client-display-settings.json` (per-display JSON)
 - Permissions: LuckPerms support with `VanillaPermissions.Fallback` (EVERYONE/OP/NOBODY)
 
@@ -67,8 +67,8 @@
 - `/dlogoff` — Client-side, OP-only, logs out
 
 ### Permission Nodes
-- `dreamdisplayx.login` — Default OP (LuckPerms supported)
-- `dreamdisplayx.logout` — Default OP (LuckPerms supported)
+- `dreamdisplaysx.login` — Default OP (LuckPerms supported)
+- `dreamdisplaysx.logout` — Default OP (LuckPerms supported)
 
 ## Changes & Commits
 
@@ -94,7 +94,7 @@
 
 ### SQLite JDBC must be a `shadow` dependency on every platform
 - `org.xerial:sqlite-jdbc` is un-relocated (absent from `dreamDisplaysShadedPackages`) and only reaches a fat jar through `shadow(libs.sqliteJdbc)`. `runtimeOnly` is not enough: `ShadowJar` only unpacks the `shadow` configuration.
-- Forge has no jarJar on 1.18.2-1.20.1, so a nested `META-INF/dreamdisplayx/sqlite-jdbc.jar` is dead weight; the `trimmedSqliteJdbc` + `isolatedSqliteJdbc` pair existed only to build that nested jar and was removed. Forge now mirrors Fabric: `shadow(libs.sqliteJdbc)` plus `excludeDreamDisplaysXSqliteNativeExtras()` inside `tasks.shadowJar`.
+- Forge has no jarJar on 1.18.2-1.20.1, so a nested `META-INF/dreamdisplaysx/sqlite-jdbc.jar` is dead weight; the `trimmedSqliteJdbc` + `isolatedSqliteJdbc` pair existed only to build that nested jar and was removed. Forge now mirrors Fabric: `shadow(libs.sqliteJdbc)` plus `excludeDreamDisplaysXSqliteNativeExtras()` inside `tasks.shadowJar`.
 - Symptom of a regression: `StorageManager` dies on server start with `java.sql.SQLException: No suitable driver`, and the jar has zero `org/sqlite/` entries plus no `META-INF/services/java.sql.Driver`. Verify an artifact with `unzip -l <jar> | grep -c 'org/sqlite/'` (expect >0) instead of trusting the build script.
 - `vendoredLibraries(libs.sqliteJdbc)` stays: it feeds the `runClient`/`runServer` dev classpath and is a different configuration from `shadow`. Do not delete it as a "duplicate".
 
@@ -115,7 +115,7 @@
 - Playlist initialization clears rows removed from persistence before restoring the current snapshot.
 
 ### 2026-10-05 — Android renderer, decoder, and overlay-text hardening
-- Pojav/FCL Android defaults to explicit libvlc `avcodec` software decoding because the desktop JVM cannot provide `android.media.MediaCodecList`; a non-empty `dreamdisplayx.hwDecode` remains an opt-in escape hatch for launchers with a real MediaCodec bridge.
+- Pojav/FCL Android defaults to explicit libvlc `avcodec` software decoding because the desktop JVM cannot provide `android.media.MediaCodecList`; a non-empty `dreamdisplaysx.hwDecode` remains an opt-in escape hatch for launchers with a real MediaCodec bridge.
 - MobileGlues is detected from launcher EGL/GL library properties and receives a bounded avcodec thread pool; Android player replacement waits briefly for the old vout to report paused without reintroducing the unsafe stop/release teardown.
 - MobileGlues bypasses the direct PBO/BGRA upload path and uses Minecraft's command encoder because the emulated desktop extension path can otherwise yield black textures.
 - Android cleanup roots retired session managers process-wide so delayed vmem/JNA callbacks and direct buffers cannot be garbage-collected while libvlc workers still reference them; vmem uses aligned strides, per-format generations, and leased callback slots, while scrub sessions retain their callback owners after pause-only teardown.
@@ -172,7 +172,7 @@ Three reports shared one theme: state that only ever existed on the video player
 
 - **CROP froze the picture while sound and the progress bar kept running.** The old `fitFrame` scaled into a `fitW`x`fitH` intermediate and then copied its centered sub-rectangle. On the CROP branch `fitW` exceeds `dstW`, and the copy loop narrowed `scratch.limit()` once per row, so the second row's `scratch.position(srcOff)` landed past the limit and threw `IllegalArgumentException` on every frame. `publishFrame` wraps the publish in `catch (Throwable)` and only logs at debug, so nothing reached `surface.publish` while libvlc kept decoding. Letterbox/crop now map each destination pixel straight back to a source pixel in one pass (letterbox bars are a zeroed row), so there is no intermediate buffer to mis-slice. `TODO.md` had carried this as "needs a reproduction that states whether the picture freezes or playback stalls" since `096bddae`; the answer is the picture freezes and playback continues.
 - **A display could come back silent after a world reload.** A Bilibili DASH rendition is split: the video player gets `:no-audio` and the dedicated audio player owns the only audible output. But `audioPlayer()` attached **no** events on Android, and `verifyVolume()` read only `mediaPlayer` — which answers `libvlc_audio_get_volume() == -1` because no audio output is attached, so the drift check returned early forever. Any audio-output rebuild on the audio player therefore stayed silent until the user touched the volume slider. Now the audio player subscribes to `PLAYING` only (its `END_REACHED` must still never end the session, because a DASH audio slave is shorter than the video), `handleEvent` routes that one event to `reassertVolume`, and `verifyVolume` repairs both mixers through `repairMixer`.
-- **60-minute videos turned into a slideshow.** The log showed `libvlc video setup: 2560x1442 ... (expected 1080x1080)` followed within seconds by `Can't keep up! Running 2004ms or 40 ticks behind`: a 1440p rendition was decoded at full size for a 1080x1080 texture and resized per frame on the vmem thread with four single-byte `ByteBuffer` accesses per output pixel (~4.7M per frame). `setup()` now writes the requested size back into libvlc's `width`/`height` out-parameters so libvlc's own SIMD swscale stage performs the downscale, and `resizeRgba` gained bulk-row and integer-downscale paths. `capToTexture` keeps the aspect ratio, rounds to even sizes, leaves anything within 10% of the texture alone, and can be disabled with `-Ddreamdisplayx.capSourceToTexture=false`.
+- **60-minute videos turned into a slideshow.** The log showed `libvlc video setup: 2560x1442 ... (expected 1080x1080)` followed within seconds by `Can't keep up! Running 2004ms or 40 ticks behind`: a 1440p rendition was decoded at full size for a 1080x1080 texture and resized per frame on the vmem thread with four single-byte `ByteBuffer` accesses per output pixel (~4.7M per frame). `setup()` now writes the requested size back into libvlc's `width`/`height` out-parameters so libvlc's own SIMD swscale stage performs the downscale, and `resizeRgba` gained bulk-row and integer-downscale paths. `capToTexture` keeps the aspect ratio, rounds to even sizes, leaves anything within 10% of the texture alone, and can be disabled with `-Ddreamdisplaysx.capSourceToTexture=false`.
 - Tests: `LibVlcFitWindowTest` (geometry invariants for both modes, the 2560x1442 and 1088x1922 cases from the log, degenerate sizes) and `LibVlcSourceCapTest` (the capping rule). The native audio path itself cannot be unit-tested.
 - Reminder for future edits to `LibVlcSessionManager.kt`: `edit_file` repeatedly mis-indents inserted blocks (it re-indents `/**` and `private val` to column 0). Re-read the region afterwards; a brace/paren balance check that strips comments and string literals catches the damage quickly.
 
@@ -181,14 +181,14 @@ Three reports shared one theme: state that only ever existed on the video player
 - **Sync procedure** (the fork's package rename makes a plain merge unusable):
   1. `git fetch upstream main`
   2. `git merge -s ours --no-commit upstream/main` — records the upstream commit as a second parent while the tree stays ours.
-  3. Commit the merge, then port the selected upstream changes by hand into the `com.dreamdisplayx` paths, as a normal commit on top.
+  3. Commit the merge, then port the selected upstream changes by hand into the `com.dreamdisplaysx` paths, as a normal commit on top.
   Never run a plain `git merge`: upstream's `com.dreamdisplays` tree would silently overwrite ours.
 - Ported: curved displays (stairs/slabs) end to end — `api/display/geometry/{ConformingMesh,DisplaySurfaces}`, client `ConformingWorldMesh`/`ConformingScreenDraw`/`DisplayGeometry` clearance, `FullDisplayData.depth`/`conforming`, `DisplayInfo` proto fields 24/25, server surface census + `conforming` stored in bit 16 of the existing `facing` column (no migration), client `DisplayScreen`/`DisplayLifecycleManager`/`DisplayApiMapper`/`ScreenRenderer`/`DisplayRegistry`.
 - Ported: keyboard shortcuts in `DisplayMenu` (`Space`, arrows, `M`, `0`–`9`, `F`, `P`; `Shift` = coarse seek/volume steps, ignored while typing), draw-time frame picking + audio master clock smoothing, `FrameSurface` display queue, `LastFrameCache` store throttle, capped libvlc stderr buffers, resolver candidate-job cancellation, the end-of-stream pause fix, emoji stripping in titles, GL texture binding cache, and the 12-language string updates.
 - Ported: protocol v1 drop. Only the frozen `version`/`premium` handshake stays (`LegacyProbe`): every client probes with `version`, a v1-only server answers `premium` and the client reports an outdated server in chat; a v1-only client is told to update (`outdatedClient`). The 8-channel `LegacyV1Payload` is gone; all three server platforms register the probe instead.
 - Deliberately NOT ported: upstream's `supportsVertical`/`canReceive` recipient gating (this fork's net layer has no vertical gate), and the `FramePrebuffer`/`AudioSink` pacing changes (those files are orphaned here — the live path is `LibVlcSessionManager` + `FrameSurface`).
 - Conforming support is now advertised as ClientHello field 29; server packet facades downgrade `conforming` to a flat representation for legacy or unadvertised clients, while the client projects subtitle and danmaku overlays through the same fitted mesh.
-- Removed dead resources: the stale `assets/dreamdisplays/lang/{client/zh_cn,server/zh}.json` leftovers from the fork rename — loaders only ever read `assets/dreamdisplayx/` (`ServerConfigModel` for server lang, the mod id for client lang).
+- Removed dead resources: the stale `assets/dreamdisplays/lang/{client/zh_cn,server/zh}.json` leftovers from the fork rename — loaders only ever read `assets/dreamdisplaysx/` (`ServerConfigModel` for server lang, the mod id for client lang).
 - **PlatformWeaver is incremental and its stale cache produces phantom errors.** `:platform:client:fabric` adds `:platform:server`'s chiseled output to its own source set and the fabric-target PlatformWeaver pass strips the `@PaperOnly`/`@NeoForgeOnly` declarations. If server files are edited and only an incremental compile runs, the stripping is not re-applied: the Paper-only classes stay stripped while their referencing files get recompiled, producing a burst of bogus `Unresolved reference 'PaperServer'` / `'PaperV2Networking'` / `playBidirectionalCompat` errors across the server module. Always `gradlew :platform:client:fabric:clean :platform:client:neoforge:clean :platform:server:clean` (or `--rerun-tasks`) before judging such an error burst — a clean 26.3 fabric compile of the same tree is green.
 - **Language-file edits must use explicit UTF-8 I/O** (`[System.IO.File]::ReadAllLines(path, UTF8)`): reading a UTF-8 lang JSON through `Get-Content` under a non-UTF-8 Windows code page double-encodes every non-ASCII string and silently corrupts all 12 files.
 
@@ -258,7 +258,7 @@ Three reports shared one theme: state that only ever existed on the video player
   player; separate renditions create a dedicated OpenSL ES audio player, while volume goes through
   `libvlc_audio_set_volume`. Desktop keeps the Java Sound callback path.
 - Video/instance: Android passes `--aout=opensles` + `--codec=avcodec` (explicit software
-  decoding by default; a non-empty `dreamdisplayx.hwDecode` can opt into a launcher MediaCodec
+  decoding by default; a non-empty `dreamdisplaysx.hwDecode` can opt into a launcher MediaCodec
   bridge); MobileGlues also receives a bounded `--avcodec-threads` value. No `--avcodec-hw`
   (desktop-only concept). **Never pass `--plugin-path` on Android**: the
   monolithic libvlc-all AAR builds VLC with loadplugins
@@ -287,12 +287,12 @@ Three reports shared one theme: state that only ever existed on the video player
   linker ALSO does not search a library's own directory for its `DT_NEEDED` deps, so the ONLY
   runtime dependency that must be preloaded first with `RTLD_GLOBAL` (`System.load`) in
   `LibVlcNativesLoader.preloadAndroidCompanions()` is the renamed libc++
-  (`libc++_dreamdisplayx.so`); without it dlopen dies on
+  (`libc++_dreamdisplaysx.so`); without it dlopen dies on
   `cannot locate symbol _ZTTNSt6__ndk118basic_stringstream...`.
 - Android native cache hygiene: `NativesDownloader.flattenPlatformDir()` wipes the destination
   before overlaying the extracted archive, and on every Android startup
   `cleanAndroidStaleNatives()` deletes any `.so` outside the AAR-era whitelist
-  (`libvlc.so` / `libc++_dreamdisplayx.so`). Without this an old APK-era `libc++_shared.so` /
+  (`libvlc.so` / `libc++_dreamdisplaysx.so`). Without this an old APK-era `libc++_shared.so` /
   `libmla.so` could survive beside the renamed libc++, and two libc++ copies loaded
   `RTLD_GLOBAL` corrupt each other's C++ vtables / thread-start pointers — observed crash
   signature when a video starts: `SIGSEGV in __pthread_start` (thread jumps to an unmapped
@@ -365,7 +365,7 @@ Three reports shared one theme: state that only ever existed on the video player
 - Android natives source: the official `org.videolan.android:libvlc-all` Maven AAR (3.7.7)
   instead of the VLC-Android APK — the library-form runtime squi2rel/VideoPlayer also uses
   (`libvlc.so` + `libvlcjni.so` + full `libc++_shared.so`; no `libmla.so`). `native/libvlc/build.sh`
-  renames libc++ to a unique SONAME (`libc++_dreamdisplayx.so`) and rewrites `libvlc.so`'s
+  renames libc++ to a unique SONAME (`libc++_dreamdisplaysx.so`) and rewrites `libvlc.so`'s
   `DT_NEEDED` via `patchelf` so the Android linker can never deduplicate it against the
   same-named `libc++_shared.so` that Pojav-style launchers (Zalith/FCL) already loaded from
   their own runtime dir — that stale copy silently bound before and lacked the stream vtable
@@ -384,7 +384,7 @@ Three reports shared one theme: state that only ever existed on the video player
   `jdbc:sqlite:` connect on Android dies in `SQLiteJDBCLoader` with
   `NativeLibraryNotFoundException` (`StorageManager` Hikari pool init → server crash on world open)
 - Fix: `util` bundles the official Bionic `libsqlitejdbc.so` (16 KB page aligned, from xerial's
-  `-sources` jar) under `dreamdisplayx/natives/sqlitejdbc/{android-aarch64,android-x64}/`; at
+  `-sources` jar) under `dreamdisplaysx/natives/sqlitejdbc/{android-aarch64,android-x64}/`; at
   runtime `SqliteAndroidCompat.ensure()` (only active when `OsInfo.isAndroid`) copies the
   arch-appropriate `.so` into `AndroidPaths.nativesCacheRoot()/sqlitejdbc/` (exec-friendly) and
   sets `org.sqlite.lib.path` + `org.sqlite.lib.name`, which `SQLiteJDBCLoader` honors BEFORE its
@@ -424,7 +424,7 @@ Three reports shared one theme: state that only ever existed on the video player
   functions the mod calls are still exported, the exported `libvlc_*` count is unchanged (338), the
   9 `DT_NEEDED` entries are identical, `JNI_OnLoad` is present in both (960 bytes), and
   `libc++_shared.so` is byte-identical (`md5 7cedaf42…`) — so `build.sh`'s `patchelf`
-  `--replace-needed libc++_shared.so libc++_dreamdisplayx.so` still matches. `libvlcjni.so` is also
+  `--replace-needed libc++_shared.so libc++_dreamdisplaysx.so` still matches. `libvlcjni.so` is also
   byte-identical (97,736 bytes). Do not "upgrade" the Android artifact further without redoing this
   check: `libvlc_media_player_get_video_decoder_info` and `libvlc_media_decoder_info_release` are
   still not exported by the AAR (they never were — see the Android section above).
@@ -449,7 +449,7 @@ Three reports shared one theme: state that only ever existed on the video player
 - ### 2026-11-04 — The native runtime cache is stamped with its release tag
 - `NativesDownloader` used to answer "is the runtime cached?" with `hasLibVlc()` alone, which only
   probes for `libvlc.so`/`libvlc.dll`/`libvlc.dylib` (plus, on Android, the renamed
-  `libc++_dreamdisplayx.so`). A file that existed was reused **forever**, so shipping a newer natives
+  `libc++_dreamdisplaysx.so`). A file that existed was reused **forever**, so shipping a newer natives
   release fixed clean installs while every existing install silently kept the old libvlc — the classic
   "it works on a fresh instance but not on mine" report.
 - The gate is now `!hasLibVlc(dir) || !isCacheCurrent(dir, manifest)`, and a successful
@@ -655,7 +655,7 @@ checks over `git status --porcelain`'s `.kt` files before committing a sweep:
    `debug`/`info`/`warn`/`error`/`isDebugEnabled`/`isInfoEnabled`/`delegate`/`channel`. Match the bare
    identifier (`(?<![\w.])logger\.`), otherwise `plugin.logger.warning(...)` is a false positive, and
    skip comment lines.
-3. **Chisel import placement** — no `com.dreamdisplayx.*` import may sit inside an unclosed `//?` block.
+3. **Chisel import placement** — no `com.dreamdisplaysx.*` import may sit inside an unclosed `//?` block.
    Note that `//?} else` (no brace) does not change nesting while `//?} else {` does; treating them the
    same makes the scanner report every version-specific vanilla import.
 
@@ -707,7 +707,7 @@ checks over `git status --porcelain`'s `.kt` files before committing a sweep:
 ## Playback backends: the `PlaybackSession` contract
 
 `MediaPlayer` does not own libvlc; it owns a **session backend**. The contract is
-`com.dreamdisplayx.media.player.session.PlaybackSession` (start / seek / quality handoff / park /
+`com.dreamdisplaysx.media.player.session.PlaybackSession` (start / seek / quality handoff / park /
 frame delivery / audio control / teardown) and `LibVlcSessionManager` is merely the first
 implementation (`backendName = "libvlc"`). The plan for this branch is to replace that implementation
 with an FFmpeg demux + decode pipeline, which is why the contract exists at all.
@@ -791,7 +791,7 @@ Rules that cost real debugging time and must not be undone:
 - **The decoder name is chosen, not hard-coded.** `FfmpegHwBackendPolicy` owns the candidate chain
   (`<codec>_mediacodec → <codec>` on Android; `<codec>_cuvid/_qsv/_d3d11va/_dxva2/_mf → <codec>` on Windows,
   `<codec>_videotoolbox → <codec>` on macOS, `<codec>_cuvid/_vaapi/_v4l2m2m → <codec>` on Linux), the
-  step-down, and the `-Ddreamdisplayx.hwDecode` override, mirroring libvlc's
+  step-down, and the `-Ddreamdisplaysx.hwDecode` override, mirroring libvlc's
   `hwBackendChain`/`advanceHwBackendAfterHwFailure`.
   It is deliberately pure JVM (no `android.*`, no bytedeco, no JNA) so all cases in `FfmpegHwBackendPolicyTest`
   run without a device; keep it that way, or the chain becomes unverifiable again. Because it must stay
@@ -801,7 +801,7 @@ Rules that cost real debugging time and must not be undone:
   sets `AV_PIX_FMT_MEDIACODEC` and passes `ndk_codec=1`; the other two set no `pix_fmt` at all. Setting the
   mediacodec pixel format on a software *or* desktop rung makes `avcodec_open2` fail, which turns
   "degrade to software" / "use desktop hardware" into empty promises.
-- **An empty `-Ddreamdisplayx.hwDecode` means "force software", not "unset".** libvlc spells this `"none"`; here the
+- **An empty `-Ddreamdisplaysx.hwDecode` means "force software", not "unset".** libvlc spells this `"none"`; here the
   value is a *decoder name*, so it is translated to the codec's software decoder. Passing `""` straight to
   `avcodec_find_decoder_by_name` returns null and turns "force software" into "force failure".
 - **A forced backend never advances.** `step == -1` (set when an override is active) makes `advance` return null and
@@ -892,7 +892,7 @@ the cause.
 The FFmpeg shared objects are **not** inside the mod jar. `native/ffmpeg/collect.sh` downloads the matching
 `org.bytedeco:ffmpeg` classifier jar on CI, drops the `ffmpeg`/`ffprobe` executables and repacks the shared
 objects; `NativesDownloader` then fetches that archive on first launch into `<natives>/<os>/<arch>/ffmpeg/` and
-publishes the directory through the `dreamdisplayx.ffmpeg.dir` system property. `FfmpegNatives.install()` (media
+publishes the directory through the `dreamdisplaysx.ffmpeg.dir` system property. `FfmpegNatives.install()` (media
 module) registers it and `FfmpegMediaCodecBridge.probe()` calls it before the first `Loader.load`.
 
 **Every other route was measured and does not work.** Do not "simplify" this back to a system property:
@@ -1052,7 +1052,7 @@ outright. Both are pure JVM logic, so both are unit-tested; neither can be cover
   `pboAllowed` is a `lazy` `runCatching { RenderBackendCompat.canUseDirectOpenGl() }.getOrDefault(false)` —
   **fail closed**, because a backend that cannot be fingerprinted is exactly the one whose fence emulation cannot
   be trusted, and one synchronising client-memory copy per frame is cheaper than three 100 ms waits — while
-  `bypassPbo` also honours the `-Ddreamdisplayx.noPboUpload` bisect switch. `waitSlotFence` returns early when
+  `bypassPbo` also honours the `-Ddreamdisplaysx.noPboUpload` bisect switch. `waitSlotFence` returns early when
   either says no. `logPathOnce()` prints the chosen path (with both switches and the probe result) once per
   process at info level; without that line a shipped log cannot distinguish the two paths at all, which is what
   made this bug take a full round of guessing.
@@ -1114,9 +1114,9 @@ outright. Both are pure JVM logic, so both are unit-tested; neither can be cover
 
 ## Language files
 
-Two independent trees, both must stay key-for-key complete: `platform/resources/src/main/resources/assets/dreamdisplayx/lang/client/*.json` (12 files, 239 keys) and `.../lang/server/*.json` (12 files, 127 keys).
+Two independent trees, both must stay key-for-key complete: `platform/resources/src/main/resources/assets/dreamdisplaysx/lang/client/*.json` (12 files, 239 keys) and `.../lang/server/*.json` (12 files, 127 keys).
 
-- **`en_us`/`en` is the source of truth.** Every other file must contain exactly the same key set; a language with fewer keys silently falls back to the raw key or to English depending on the loader, and on older Minecraft versions a missing key can render as the literal translation key. A key added to English and not to the others is invisible in an English dev client and only shows up as "some strings are still English" or "some strings show as `dreamdisplayx.foo.bar`" in a translated client — which is exactly how the danmaku, sort, display-mode and config entries went missing from 10 languages.
+- **`en_us`/`en` is the source of truth.** Every other file must contain exactly the same key set; a language with fewer keys silently falls back to the raw key or to English depending on the loader, and on older Minecraft versions a missing key can render as the literal translation key. A key added to English and not to the others is invisible in an English dev client and only shows up as "some strings are still English" or "some strings show as `dreamdisplaysx.foo.bar`" in a translated client — which is exactly how the danmaku, sort, display-mode and config entries went missing from 10 languages.
 - **Both language sides have separate file naming**: client uses `<locale>.json` (`en_us`, `zh_cn`, `de_de`, ...), server uses `<lang>.json` (`en`, `zh`, `de`, ...). Do not copy one naming scheme over the other.
 - **Server files are *not* flat strings.** Most values are MiniMessage/legacy-coloured strings, but `modRequired` (and any similar) is a JSON **component object**. Treat every value as `Any` when scripting; a validator that calls `.count('%s')` on the value crashes on those entries.
 - **Never rewrite these files with `json.dump`.** The existing files carry `\u0026`-escaped colour codes and a two-space-after-colon layout that a round-trip through a JSON serializer does not reproduce, so a "merge script" silently reformats all 400+ lines of every file it touches and buries the four real additions in noise (`git diff --stat` showed `424 +++---` per file). Add keys with a targeted text edit, or re-serialize only when you genuinely intend to reformat the file.
@@ -1139,7 +1139,7 @@ Every code change MUST be followed by ALL of the below before the task is consid
 - When touching a module that has no tests yet, add at least one focused test for the new/changed behavior instead of leaving it uncovered.
 - **CI runs unit tests** since the `unit-test` job landed in `_build.yml`. It currently covers `:api` and `:core` only — the two modules whose tests are pure JVM and were verified green (199 tests). The remaining modules (`:util`, `:media:*`, `:platform:*`, ~83 test files) still have **never-executed** test sources; enable them one module at a time only after `./gradlew :<module>:test` is green locally, otherwise the first red CI belongs to pre-existing breakage rather than to the change under review.
 - That job deliberately has no `needs:` and no version matrix: `:api`/`:core` carry no chisel output, so it runs on a bare JDK 25 in ~1 minute, independent of the 10-version build. Do not fold it into `build`; that would pay the 10x matrix cost for a JVM-only check.
-- `SchemaDriftTest` reads `src/main/proto/dreamdisplayx.proto` **relative to the working directory**, which Gradle sets to the module dir. Running it by hand from the repo root fails with a misleading "schema is out of date"; `cd core && ...` passes. Do not "fix" the schema in response to that failure.
+- `SchemaDriftTest` reads `src/main/proto/dreamdisplaysx.proto` **relative to the working directory**, which Gradle sets to the module dir. Running it by hand from the repo root fails with a misleading "schema is out of date"; `cd core && ...` passes. Do not "fix" the schema in response to that failure.
 
 ### Task Tracking (MANDATORY)
 Every task MUST be tracked in the session's `todo` task list at all times:
@@ -1203,15 +1203,15 @@ Every task MUST be tracked in the session's `todo` task list at all times:
 `api/src/main/kotlin/com/dreamdisplays/` is a **verbatim copy** of upstream's `com.dreamdisplays.api` tree (101 files), and `core/src/main/kotlin/com/dreamdisplays/core/addon/` is the matching `AddonManager`/binders. The point is binary compatibility: an addon compiled against upstream references `com.dreamdisplays.api.addon.Addon` and friends, and those fully-qualified names must exist here at runtime too.
 
 Rules that keep this honest:
-- **Never rename or relocate `com.dreamdisplays`.** `dreamDisplaysShadedPackages` in `gradle/src/main/kotlin/support/shadow/DreamDisplaysXShadow.kt` must never gain a `com.dreamdisplays` entry; `relocateDreamDisplaysXSharedPackages()` runs on every loader's `shadowJar` and would silently rewrite the compatible package into `com.dreamdisplayx.libs.com.dreamdisplays`.
+- **Never rename or relocate `com.dreamdisplays`.** `dreamDisplaysShadedPackages` in `gradle/src/main/kotlin/support/shadow/DreamDisplaysXShadow.kt` must never gain a `com.dreamdisplays` entry; `relocateDreamDisplaysXSharedPackages()` runs on every loader's `shadowJar` and would silently rewrite the compatible package into `com.dreamdisplaysx.libs.com.dreamdisplays`.
 - The copy stays dependency-free: upstream's api imports only `java.*`, `kotlin.*` and `kotlinx.serialization`. Do not add Minecraft, libvlc or platform types to it, or `api` stops being a pure-Kotlin module that both loaders share.
-- Bridging lives in `core/src/main/kotlin/com/dreamdisplays/core/bridge/`, not inside the copied tree. `ForkApiBackend` implements upstream's `ApiBackend` on top of the fork's `DisplayService`/`PlaybackService`; `CompatPlatform.kt` adapts `com.dreamdisplayx.api.platform.identity.Platform` to upstream's `Platform` (two *different* interfaces — passing one where the other is expected is a `ClassCastException`, hence `PlatformBridge`, `SchedulerBridge`, `TaskHandleBridge`, `LoggerBridge`, `PathsBridge`).
+- Bridging lives in `core/src/main/kotlin/com/dreamdisplays/core/bridge/`, not inside the copied tree. `ForkApiBackend` implements upstream's `ApiBackend` on top of the fork's `DisplayService`/`PlaybackService`; `CompatPlatform.kt` adapts `com.dreamdisplaysx.api.platform.identity.Platform` to upstream's `Platform` (two *different* interfaces — passing one where the other is expected is a `ClassCastException`, hence `PlatformBridge`, `SchedulerBridge`, `TaskHandleBridge`, `LoggerBridge`, `PathsBridge`).
 - `ForkApiBackend` takes an `addonSink: ((Any) -> Unit)?`. If it is absent, `registerAddon` logs and refuses; if present, every registered `@Addon` goes straight to `AddonManager.register`. There is exactly **one** addon annotation family (`com.dreamdisplays.api.addon.Addon`) and exactly one manager (upstream's `AddonManager`), so an upstream addon and a fork-only addon share the same dependency graph, enable order and reverse-order teardown.
 - Registration matches upstream: there is **no addon scanning**. `DreamDisplays.register(addon)` → `ApiHolder.whenReady` → `ForkApiBackend.registerAddon` → `AddonManager.register`. `ServerHolder.attach` / `ApiHolder.attach` must run **before** `AddonManager.start()`, otherwise registrations made during boot stay queued forever (`ServerHolder.detach` only clears `current`, it does not drain).
-- `kotlin`/`kotlinx` *are* relocated (`com.dreamdisplayx.libs.*`) — upstream does the same with its own prefix, so this is upstream-native behaviour, not a fork regression. Keep public signatures taking `Any`/`Consumer`/plain JVM types (as `DreamDisplays.register(addon: Any)` and `Events.on(T::class.java, Consumer)` do) instead of `Function0`/`Function1`, so relocated descriptors cannot differ from what an addon compiled against upstream expects.
+- `kotlin`/`kotlinx` *are* relocated (`com.dreamdisplaysx.libs.*`) — upstream does the same with its own prefix, so this is upstream-native behaviour, not a fork regression. Keep public signatures taking `Any`/`Consumer`/plain JVM types (as `DreamDisplays.register(addon: Any)` and `Events.on(T::class.java, Consumer)` do) instead of `Function0`/`Function1`, so relocated descriptors cannot differ from what an addon compiled against upstream expects.
 - Server wiring is `ServerAddonRuntime` (`platform/server/api`): `start(host, resolver)` installs the `ServerVetoes.PositionResolver`, then `ServerAddonHooks.install(host)`, then builds `ServerAddonVetoBridge`, then `ServerHolder.attach(ServerAddonBackend(...))`, then `AddonManager.start()`. Both `PaperServer.doEnable` and `VanillaBootstrap.onServerStarted` call it; both `doDisable` / `onServerStopping` call `ServerAddonRuntime.stop()`. `AddonManager` is held in a `by lazy`, so a `/reload` keeps its registrations.
 - An addon veto must land in the **same** `DisplayVetoRegistry` the built-in create / delete / set-video gates consult. `ServerAddonVetoBridge` exists for that: it lazily subscribes to `host.vetoes()`, converts the fork's `DisplayVeto` (flat `Target`) into upstream's `com.dreamdisplays.api.server.DisplayVeto` (which carries a `ServerDisplay`), runs the addon listeners, and writes a denial back with `forkVeto.deny(...)`. Registering the addon listeners beside the registry instead would let an addon veto a change that then happened anyway.
-- **`com.dreamdisplays.api.*` and `com.dreamdisplayx.api.*` are different classes that share names.** `DisplayFacing`, `PlaybackMode` and `DisplayAccess` each exist twice with identical constants. `ServerAddonHost` / `ServerAddonDisplay` are declared in upstream's terms (an upstream-compiled addon must see the types it knows), while a stored row (`DisplayData`, `PaperDisplayData`, `VanillaDisplayData`) uses the fork's. Both hosts therefore import upstream's enums and translate explicitly — `toUpstreamMode` / `toUpstreamAccess` outwards, `toForkAccess` back — instead of assigning one to the other. Passing the wrong family compiles nowhere but produces `Class … is not abstract and does not implement abstract members` plus `Argument type mismatch`, because the override then matches no member at all.
+- **`com.dreamdisplays.api.*` and `com.dreamdisplaysx.api.*` are different classes that share names.** `DisplayFacing`, `PlaybackMode` and `DisplayAccess` each exist twice with identical constants. `ServerAddonHost` / `ServerAddonDisplay` are declared in upstream's terms (an upstream-compiled addon must see the types it knows), while a stored row (`DisplayData`, `PaperDisplayData`, `VanillaDisplayData`) uses the fork's. Both hosts therefore import upstream's enums and translate explicitly — `toUpstreamMode` / `toUpstreamAccess` outwards, `toForkAccess` back — instead of assigning one to the other. Passing the wrong family compiles nowhere but produces `Class … is not abstract and does not implement abstract members` plus `Argument type mismatch`, because the override then matches no member at all.
 - That mistake is invisible to a hand-rolled `kotlinc` check: compiling `api` + `core` + `platform/server` sources directly does not run chisel or PlatformWeaver, so the per-version generated tree never exists and the cross-package mismatch stays unresolved. Read the CI job log (`gh api repos/<owner>/<repo>/actions/jobs/<id>/logs`) rather than trusting a local green.
 - Client wiring is `ClientApiBridgeModule` (`platform/client/common`), registered last in `ClientStartupManager.defaultModules` with `dependencies = listOf(CoreDisplayModule.id, CorePlaybackModule.id, MediaResolverModule.id)`.
 
@@ -1487,7 +1487,7 @@ all three were verified against the actual jars, not from memory:
   `(String, Type, int, String)`, category is a translation-key string. From 1.21.11: the fourth parameter is
   `KeyMapping.Category`, a record around an `Identifier`. The category *translation key* changes with it —
   legacy is `key.categories.<ns>`, the record form derives `key.category.<ns>.<path>`. Lang files carry
-  **both** spellings (`key.categories.dreamdisplayx` and `key.category.dreamdisplayx.hotkeys`).
+  **both** spellings (`key.categories.dreamdisplaysx` and `key.category.dreamdisplaysx.hotkeys`).
 - **`InputConstants.Type.KEYSYM` was renamed to `KEYBOARD` in 26.3**, and `SCANCODE` was removed. 26.1.2 and
   26.2 still expose `KEYSYM`/`SCANCODE`/`MOUSE`; 26.3 has only `KEYBOARD`/`MOUSE`. `HotkeyKeyMappings`
   routes this through one `keyboardType` property gated `//? if >=26.3`.

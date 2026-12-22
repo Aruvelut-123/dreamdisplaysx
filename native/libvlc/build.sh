@@ -37,7 +37,7 @@ LIBVLC_ALL_VER="${LIBVLC_ALL_VER:-3.7.7}"
 # deduplicate it against a same-named libc++_shared.so that a Pojav-style
 # launcher (Zalith/FCL) already loaded from its own runtime dir. libvlc.so's
 # DT_NEEDED is rewritten to this name during packaging (patchelf below).
-ANDROID_CXX_SONAME="libc++_dreamdisplayx.so"
+ANDROID_CXX_SONAME="libc++_dreamdisplaysx.so"
 
 if [[ -z "$OS_NAME" || -z "$OS_ARCH" ]]; then
   echo "usage: build.sh <Linux|Windows|Mac|Android> <x86_64|aarch64> [vlc_version]" >&2

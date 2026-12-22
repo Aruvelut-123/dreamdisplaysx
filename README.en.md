@@ -2,7 +2,7 @@
 [![License](https://img.shields.io/github/license/Aruvelut-123/dreamdisplaysx)](https://github.com/Aruvelut-123/dreamdisplaysx/blob/main/LICENSE)
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplayx/icon.png" alt="Dream DisplaysX" width="180">
+  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplaysx/icon.png" alt="Dream DisplaysX" width="180">
 </div>
 
 # Bring real video playback to Minecraft
@@ -71,11 +71,11 @@ version-independent as well.
 Grab the `.jar` for your loader and Minecraft version from the
 [latest release](https://github.com/Aruvelut-123/dreamdisplaysx/releases/latest):
 
-- `dreamdisplayx-fabric-<mc>-<version>.jar` — Fabric / Quilt client or server mod
-- `dreamdisplayx-forge-<mc>-<version>.jar` — Forge client or server mod (1.18.2 – 1.20.1)
-- `dreamdisplayx-neoforge-<mc>-<version>.jar` — NeoForge client or server mod (1.21.1+)
-- `dreamdisplayx-paper-<version>.jar` — Paper plugin
-- `dreamdisplayx-velocity-<version>.jar` / `dreamdisplayx-bungeecord-<version>.jar` — proxy plugins
+- `dreamdisplaysx-fabric-<mc>-<version>.jar` — Fabric / Quilt client or server mod
+- `dreamdisplaysx-forge-<mc>-<version>.jar` — Forge client or server mod (1.18.2 – 1.20.1)
+- `dreamdisplaysx-neoforge-<mc>-<version>.jar` — NeoForge client or server mod (1.21.1+)
+- `dreamdisplaysx-paper-<version>.jar` — Paper plugin
+- `dreamdisplaysx-velocity-<version>.jar` / `dreamdisplaysx-bungeecord-<version>.jar` — proxy plugins
 
 On the **client**, drop the jar into your mods folder. On the **server**, install the matching mod or plugin.
 
@@ -122,7 +122,7 @@ Things worth knowing:
 # Android (PojavLauncher / FCL / Zalith)
 
 - Runs on **ARM64** and **x86_64** launchers; audio uses libvlc's OpenSL ES output
-- Decode defaults to software `avcodec`; opt into a launcher MediaCodec bridge with `-Ddreamdisplayx.hwDecode=<module>`
+- Decode defaults to software `avcodec`; opt into a launcher MediaCodec bridge with `-Ddreamdisplaysx.hwDecode=<module>`
 - MobileGlues bounds the decoder thread pool and bypasses the PBO upload path that can produce black frames
 - Subtitle and danmaku textures load an Android system CJK font when Cacio/AWT is available and degrade safely otherwise
 
@@ -157,7 +157,7 @@ engine in use:
 | Session contract `PlaybackSession` | ✅ Done | The 37 call sites previously hard-wired in `MediaPlayer` are now an interface; `LibVlcSessionManager` is the first implementation (`backendName = "libvlc"`) |
 | Demuxer `FfmpegDemuxer` | ✅ Done | `avformat_open_input` + `av_read_frame`, drops non-video packets automatically |
 | Decoder `AndroidMediaCodecHwSolver` | ✅ Done | FFmpeg `h264_mediacodec` / `hevc_mediacodec`, emits packed BGRA; pixel format now follows `hardware` so it can drop to software |
-| HW backend choice `FfmpegHwBackendPolicy` | ✅ Done | Candidate chain + step-down + `-Ddreamdisplayx.hwDecode` override; pure JVM, 16 unit tests. Android chain is `<codec>_mediacodec → software`, the desktop chain orders `cuvid/qsv/vaapi/videotoolbox → software` |
+| HW backend choice `FfmpegHwBackendPolicy` | ✅ Done | Candidate chain + step-down + `-Ddreamdisplaysx.hwDecode` override; pure JVM, 16 unit tests. Android chain is `<codec>_mediacodec → software`, the desktop chain orders `cuvid/qsv/vaapi/videotoolbox → software` |
 | `FfmpegSession` implementation | ✅ Done | Wires demux, decode and PCM audio output into a demux → decode → publish session, shared by desktop and Android |
 | Desktop FFmpeg decode | ✅ Done | Desktop uses the standalone hardware decoders (NVDEC / QSV / VA-API / VideoToolbox) and steps down to software |
 | Moving audio off libvlc | 🟡 Desktop done | Desktop emits PCM through a Java Sound `SourceDataLine`; Android's `AudioTrack` route is not wired yet, so libvlc still carries it there |
@@ -222,7 +222,7 @@ cd dreamdisplaysx
 
 Multi-version builds use [Stonecutter](https://github.com/kikugie/stonecutter); version properties live in
 `versions.json` and the active one in `versions/active.txt`. libvlc and SQLite natives are produced by CI and
-downloaded on first boot into `./dreamdisplayx/natives/<os>/<arch>/`, never bundled into the jar.
+downloaded on first boot into `./dreamdisplaysx/natives/<os>/<arch>/`, never bundled into the jar.
 
 # Disclaimer
 

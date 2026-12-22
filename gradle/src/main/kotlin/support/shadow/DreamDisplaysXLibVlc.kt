@@ -7,7 +7,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
-private val libvlcLogger = Logging.getLogger("dreamdisplayx.libvlc-natives")
+private val libvlcLogger = Logging.getLogger("dreamdisplaysx.libvlc-natives")
 
 /**
  * Maps a platform key (e.g. `linux-x64`) to the libvlc native resource sub-path.

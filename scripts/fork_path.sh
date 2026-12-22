@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Print the fork-relative path for an upstream-relative path.
 #   platform/client/common/src/main/kotlin/com/dreamdisplays/x/Y.kt
-#   -> platform/client/common/src/main/kotlin/com/dreamdisplayx/x/Y.kt
+#   -> platform/client/common/src/main/kotlin/com/dreamdisplaysx/x/Y.kt
 #
 # File basenames that embed the product name are renamed too:
 #   DreamDisplaysApi.kt      -> DreamDisplaysXApi.kt
@@ -13,10 +13,10 @@ set -euo pipefail
 
 path="$1"
 
-path="${path//com\/dreamdisplays\//com\/dreamdisplayx\/}"
-path="${path//dreamdisplays.kotlin-conventions/dreamdisplayx.kotlin-conventions}"
-path="${path//dreamdisplays.serialization-conventions/dreamdisplayx.serialization-conventions}"
-path="${path//dreamdisplays.stonecutter-versions/dreamdisplayx.stonecutter-versions}"
+path="${path//com\/dreamdisplays\//com\/dreamdisplaysx\/}"
+path="${path//dreamdisplays.kotlin-conventions/dreamdisplaysx.kotlin-conventions}"
+path="${path//dreamdisplays.serialization-conventions/dreamdisplaysx.serialization-conventions}"
+path="${path//dreamdisplays.stonecutter-versions/dreamdisplaysx.stonecutter-versions}"
 
 dir="$(dirname "$path")"
 base="$(basename "$path")"

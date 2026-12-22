@@ -1,6 +1,6 @@
 plugins {
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.serialization-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.serialization-conventions")
     `maven-publish`
 }
 
@@ -15,7 +15,7 @@ java {
 publishing {
     publications {
         create<MavenPublication>("api") {
-            artifactId = "dreamdisplayx-api"
+            artifactId = "dreamdisplaysx-api"
             from(components["java"])
             pom {
                 name.set("Dream Displays API")
