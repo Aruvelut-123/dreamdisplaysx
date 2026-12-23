@@ -1,5 +1,7 @@
 package com.dreamdisplaysx.media.player.managers
 
+import com.dreamdisplaysx.media.player.pipeline.SeekLanding
+import com.dreamdisplaysx.media.player.pipeline.classifySeekLanding
 import kotlin.test.Test
 import kotlin.test.assertEquals
 

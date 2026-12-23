@@ -31,24 +31,29 @@ internal object FfmpegCodecScheduler {
         private set
 
     /**
-     * 探测一次（由配置开关触发）。
+     * 探测一次（启动时调用）。
      *
      * 桌面端不再短路为软解/libvlc：只要下载到的 FFmpeg 运行时能注册，`useFfmpeg` 就为 true，
      * 由 `FfmpegHwBackendPolicy` 在桌面链上按 `cuvid/qsv/vaapi/videotoolbox → 软件` 逐级降级。
      *
-     * @param ffmpegPipelineEnabled 客户端 `enable-ffmpeg-pipeline` 的取值
+     * @param ffmpegPipelineEnabled 旧参数，保留以兼容调用方；现在恒为 true（FFmpeg 是唯一后端）
      */
     fun probeAndSet(ffmpegPipelineEnabled: Boolean) {
         if (!ffmpegPipelineEnabled) {
             useFfmpeg = false
-            logger.info("FFmpeg pipeline disabled by config, using libvlc")
+            logger.info("FFmpeg pipeline disabled by caller; keeping the legacy flag only")
             return
         }
+        probeAndSet()
+    }
+
+    /** 探测 FFmpeg 运行时并把 `useFfmpeg` 设为可用性结果。 */
+    fun probeAndSet() {
         // 原生运行时是否就绪与平台无关；Android 额外要求 MediaCodec 桥可用（硬解门槛）。
         val runtimeReady = FfmpegNatives.install()
         if (!runtimeReady) {
             useFfmpeg = false
-            logger.warn("FFmpeg pipeline enabled but the native runtime is not available, using libvlc")
+            logger.warn("FFmpeg native runtime is not available")
             return
         }
         if (OsInfo.isAndroid) {

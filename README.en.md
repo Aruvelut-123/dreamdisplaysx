@@ -95,7 +95,7 @@ On the **client**, drop the jar into your mods folder. On the **server**, instal
 - **Bilibili account login** — QR login (`/dlogin`), AES-256-GCM `SESSDATA` storage, global cross-server sync,
   VIP badge, search, Simplified Chinese, and danmaku
 - **RTMP / RTMPS / SRT ingest** — feed an OBS-style stream into a display
-- **libvlc playback engine** — JNA binding with decoupled video and audio clocks
+- **FFmpeg playback engine** — native demux, decode, audio and master clock
 - **Every platform** — Fabric, Forge, NeoForge, Paper, Velocity and BungeeCord builds
 
 # Moving structures (Valkyrien Skies / Sable)
@@ -121,20 +121,17 @@ Things worth knowing:
 
 # Android (PojavLauncher / FCL / Zalith)
 
-- Runs on **ARM64** and **x86_64** launchers; audio uses libvlc's OpenSL ES output
-- Decode defaults to software `avcodec`; opt into a launcher MediaCodec bridge with `-Ddreamdisplaysx.hwDecode=<module>`
+- Runs on **ARM64** and **x86_64** launchers; audio goes through `AudioTrack`
+- Decode runs on FFmpeg; use `-Ddreamdisplaysx.hwDecode=<module>` to pick a decode backend
 - MobileGlues bounds the decoder thread pool and bypasses the PBO upload path that can produce black frames
 - Subtitle and danmaku textures load an Android system CJK font when Cacio/AWT is available and degrade safely otherwise
 
-# Playback engine: migrating from libvlc back to FFmpeg
+# Playback engine: FFmpeg
 
-The long-term goal of this branch is to **replace the playback engine wholesale, moving from libvlc
-back to FFmpeg** — not to patch libvlc, and not merely to add one Android renderer. libvlc is an
-all-in-one "demux + decode + render + audio" stack; moving back to FFmpeg means splitting those four
-layers apart and driving each of them through FFmpeg's own APIs, until no in-process libvlc instance
-is needed at all.
+The playback engine is now fully FFmpeg: demuxing, decoding, frame publishing, audio output and the
+master clock are all handled by `FfmpegSession`, with no in-process libvlc instance left.
 
-## Why migrate
+## Why libvlc was dropped
 
 - **Control.** libvlc hides demux, decode, render and the audio clock inside its own
   `libvlc_media_player`, exposing only a handful of options. When something like A/V drift, volume
@@ -147,14 +144,13 @@ is needed at all.
 - **Testability.** Demuxing and decoding are pure data flows that can be verified without a player;
   libvlc's behaviour can only be checked on a real device.
 
-## What already landed
+## Implementation notes
 
 ### Session contract
 
 `PlaybackSession` defines the whole lifecycle the player needs: start, seek, quality handoff,
 park/resume, frame delivery, audio control and teardown. `MediaPlayer` holds the interface rather than
-a concrete class, so adding a backend does not touch the call sites, and no call site has to detect
-the backend with an `is LibVlcSessionManager` check — `backendName` answers that.
+a concrete class, so call sites never type-check the backend.
 
 ### Demuxing
 
@@ -179,18 +175,11 @@ Two implementation details that matter:
   one pass, feeding the existing `FramePixelFormat.BGRA32` upload path. The GPU-YUV planar path is
   deliberately not used: it renders a black screen under Sodium and is permanently disabled.
 
-### Configuration switch
+### Audio
 
-`enable-ffmpeg-pipeline` (**default `false`**) gates the pipeline:
-
-```toml
-enable-ffmpeg-pipeline = true
-```
-
-It reaches the media layer as `PlaybackConfig.ffmpegPipelineEnabled`; the default keeps hosts that do
-not implement the property unchanged. The switch is **cross-platform**: Android uses the MediaCodec NDK
-hardware backend, desktop uses the standalone hardware decoders (`h264_cuvid` / `h264_qsv` /
-`h264_vaapi` / `h264_videotoolbox`) and steps down to software decode.
+`FfmpegAudioDecoder` → `FfmpegAudioOutput` (`AudioTrack` on Android, `SourceDataLine` on desktop).
+A DASH source with a separate audio URL opens a second, audio-only `FfmpegDemuxer`. The audio output
+is also the master clock — it is a continuous stream and therefore steadier than a wall clock.
 
 # Building from source
 
@@ -201,7 +190,7 @@ cd dreamdisplaysx
 ```
 
 Multi-version builds use [Stonecutter](https://github.com/kikugie/stonecutter); version properties live in
-`versions.json` and the active one in `versions/active.txt`. libvlc and SQLite natives are produced by CI and
+`versions.json` and the active one in `versions/active.txt`. FFmpeg and SQLite natives are produced by CI and
 downloaded on first boot into `./dreamdisplaysx/natives/<os>/<arch>/`, never bundled into the jar.
 
 # Disclaimer
@@ -211,4 +200,3 @@ Dream DisplaysX is not affiliated with the original Dream Displays project or Mo
 # Credits
 
 - **[Dream Displays](https://github.com/arnodoelinger/dreamdisplays)** — the upstream project this fork is based on
-- **[VideoPlayer-Library](https://github.com/squi2rel/VideoPlayer-Library)** — reference for the libvlc native build and packaging

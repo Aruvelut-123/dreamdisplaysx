@@ -13,20 +13,13 @@ import java.io.IOException
 import java.nio.file.Files
 
 /**
- * Downloads the native LibVLC runtime from a pinned GitHub Release into the
+ * Downloads the native FFmpeg runtime from a pinned GitHub Release into the
  * working directory's `dreamdisplaysx/natives/<os>/<arch>/` folder.
  *
  * The manifest (`dreamdisplaysx/natives-manifest.json` bundled in the jar) maps
  * each platform to a release asset name. Downloads are proxied through
  * gh-proxy.com (with a direct GitHub fallback) so that users behind restrictive
  * networks can still fetch the binaries.
- *
- * sqlite-jdbc is no longer downloaded: on NeoForge it ships as a jar-in-jar and
- * on Fabric/Paper the stock native binaries inside the fat loader jar are used
- * directly. On Android the stock jar has no usable native (its Linux-Android
- * builds are absent from the published artifact), so [SqliteAndroidCompat]
- * extracts a bundled Bionic build and points sqlite-jdbc at it via the
- * `org.sqlite.lib.path` / `org.sqlite.lib.name` system properties.
  */
 object NativesDownloader {
 
@@ -57,7 +50,6 @@ object NativesDownloader {
     private data class Manifest(
         val version: Int,
         val release_base: String,
-        val libvlc: Map<String, String>,
         val ffmpeg: Map<String, String>,
     )
 
@@ -131,40 +123,6 @@ object NativesDownloader {
             return
         }
 
-        val libvlcAsset = manifest.libvlc[platformKey]
-
-        val nativesDir = File("$baseDir/$osDir/$archDir")
-        nativesDir.mkdirs()
-
-        // LibVLC
-        if (libvlcAsset != null) {
-            val libvlcDir = File(nativesDir, "libvlc")
-            if (OsInfo.isAndroid) {
-                // A previous release shipped four APK-era companions (libc++_shared.so /
-                // libmla.so / libvlcjni.so). Since the AAR switch those files are stale and
-                // must never linger next to the new libc++_dreamdisplaysx.so: two libc++
-                // runtimes in the same process is a guaranteed native crash (VLC thread
-                // start routines jump to unmapped addresses). Heal existing dirty caches
-                // even when hasLibVlc() below reports the cache as valid.
-                cleanAndroidStaleNatives(libvlcDir)
-            }
-            if (!hasLibVlc(libvlcDir) || !isCacheCurrent(libvlcDir, manifest)) {
-                logger.info("LibVLC natives not cached at {}; downloading {}", libvlcDir, libvlcAsset)
-                downloadAndExtractTarGz(manifest.release_base, libvlcAsset, libvlcDir)
-                writeStamp(libvlcDir, manifest)
-            } else {
-                logger.info("LibVLC natives already cached at {}", libvlcDir)
-            }
-            // Set system properties for vlcj
-            System.setProperty("jna.library.path", libvlcDir.absolutePath)
-            val pluginsDir = File(libvlcDir, "plugins")
-            if (pluginsDir.isDirectory) {
-                System.setProperty("VLC_PLUGIN_PATH", pluginsDir.absolutePath)
-            }
-        } else {
-            logger.warn("No LibVLC asset for platform {}", platformKey)
-        }
-
         // FFmpeg
         //
         // The files are extracted into `ffmpeg/` and the directory is published
@@ -172,6 +130,9 @@ object NativesDownloader {
         // on JavaCPP) reads it and registers the libraries with
         // `Loader.foundLibraries`. See FfmpegNatives for why the usual
         // java.library.path / cachedir routes do not work.
+        val nativesDir = File("$baseDir/$osDir/$archDir")
+        nativesDir.mkdirs()
+
         val ffmpegAsset = manifest.ffmpeg[platformKey]
         if (ffmpegAsset != null) {
             val ffmpegDir = File(nativesDir, "ffmpeg")
@@ -184,7 +145,7 @@ object NativesDownloader {
             }
             System.setProperty(FFMPEG_DIR_PROPERTY, ffmpegDir.absolutePath)
         } else {
-            logger.info("No FFmpeg asset for platform {}; keeping the libvlc video path", platformKey)
+            logger.warn("No FFmpeg asset for platform {}; FFmpeg playback will be unavailable", platformKey)
         }
     }
 
@@ -215,11 +176,10 @@ object NativesDownloader {
     private fun parseManifest(json: String): Manifest {
         val version = parseJsonInt(json, "version")
         val releaseBase = parseJsonString(json, "release_base")
-        val libvlc = parseJsonMap(json, "libvlc")
         // "ffmpeg" is optional so an older manifest still parses; an empty map
         // simply means this release carries no FFmpeg runtime.
         val ffmpeg = runCatching { parseJsonMap(json, "ffmpeg") }.getOrDefault(emptyMap())
-        return Manifest(version, releaseBase, libvlc, ffmpeg)
+        return Manifest(version, releaseBase, ffmpeg)
     }
 
     // ── Tar.gz extraction ──────────────────────────────────────────────────
@@ -312,53 +272,13 @@ object NativesDownloader {
         }
     }
 
-    // ── Cache validation ───────────────────────────────────────────────────
-
-    /**
-     * Android companions that belong in the AAR-era cache. Anything else is stale.
-     *
-     * Deliberately NOT whitelisted: `libvlcjni.so`. The pure-JNA pipeline never needs it
-     * (libvlc.so's DT_NEEDED references only libc++/libm/libEGL/etc; the ten "libvlcjni"
-     * strings inside libvlc.so are build-path macros, not runtime dlopens), and if it is
-     * ever System.load'ed its JNI_OnLoad immediately fails: it calls FindClass on
-     * "android/os/Build$VERSION", which does not exist on Pojav-style game JVMs
-     * (desktop OpenJDK, no android.* framework classes) → NoClassDefFoundError → the JVM
-     * dlcloses the library, but JNI_OnLoad has already spawned native worker threads whose
-     * start routines point into libvlcjni's own text → the threads crash in
-     * `__pthread_start` once the library is unmapped (observed crash pc in the unmapped gap
-     * right after an "Unloaded shared library" event). Keeping libvlcjni.so out of the
-     * cache means it can never be (re)loaded.
-     */
-    private val androidWhitelist = setOf("libvlc.so", "libc++_dreamdisplaysx.so")
-
-    /**
-     * Removes every `.so` in [dir] that is not part of the current Android runtime format.
-     *
-     * Stale APK-era companions (`libc++_shared.so` / `libmla.so`) must never be preloaded
-     * next to the renamed `libc++_dreamdisplaysx.so`: two libc++ copies loaded RTLD_GLOBAL
-     * into one process corrupt each other's vtable / thread-start pointers (observed as
-     * `SIGSEGV in __pthread_start`). The AAR-era `libvlcjni.so` is excluded for the same
-     * reason — its JNI_OnLoad crashes on desktop-style game JVMs and it is not a dependency
-     * of libvlc.so (see [androidWhitelist]). This is called on every Android startup so
-     * even a cache that was previously mixed heals itself without a full re-download.
-     */
-    private fun cleanAndroidStaleNatives(dir: File) {
-        if (!dir.isDirectory) return
-        dir.listFiles()?.forEach { file ->
-            if (file.isFile && file.name.endsWith(".so") && file.name !in androidWhitelist) {
-                logger.warn("Removing stale Android native companion {}", file.name)
-                file.delete()
-            }
-        }
-    }
-
     // ── Cache versioning ───────────────────────────────────────────────────
 
     /**
      * Whether the runtime already on disk came from the release this jar was built against.
      *
-     * Without this, [hasLibVlc] alone pins a user to whatever binaries they first downloaded: a
-     * mod update that ships a newer natives release would keep loading the old libvlc for every
+     * Without this, the file probe alone pins a user to whatever binaries they first downloaded: a
+     * mod update that ships a newer natives release would keep loading the old runtime for every
      * existing install while clean installs got the fix. The stamp file records the release tag
      * so the two can be compared.
      *
@@ -407,26 +327,6 @@ object NativesDownloader {
         }
     }
 
-    private fun hasLibVlc(dir: File): Boolean {
-        if (!dir.isDirectory) return false
-        // Android archives ship a single monolithic libvlc.so (plugins statically linked in),
-        // so the plain libvlc.so probe works there too.
-        val probeName = when {
-            OsInfo.isWindows -> "libvlc.dll"
-            OsInfo.isMac -> "libvlc.dylib"
-            else -> "libvlc.so"
-        }
-        if (!File(dir, probeName).isFile) return false
-        // Cache format check: since the Android AAR switch (unique libc++ SONAME), a valid
-        // cache MUST carry the renamed libc++ companion. Old APK-based caches (libc++_shared.so
-        // + libmla.so) are invalid and must be re-downloaded, otherwise the stale libc++ would
-        // keep libvlc.so's dlopen failing with "cannot locate symbol".
-        if (OsInfo.isAndroid) {
-            return File(dir, "libc++_dreamdisplaysx.so").isFile
-        }
-        return true
-    }
-
     /**
      * Whether [dir] holds a usable FFmpeg runtime.
      *
@@ -466,7 +366,7 @@ object NativesDownloader {
     }
 
     /**
-     * Parses a JSON object map at the top level (e.g. `"libvlc": {...}`).
+     * Parses a JSON object map at the top level (e.g. `"ffmpeg": {...}`).
      * Returns a map of string → string, assuming all values are strings.
      */
     private fun parseJsonMap(json: String, key: String): Map<String, String> {

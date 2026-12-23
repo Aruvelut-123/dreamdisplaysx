@@ -37,16 +37,6 @@ interface PlaybackConfig {
     val hwAccelCandidates: List<String> get() = emptyList()
 
     /**
-     * Whether the standalone FFmpeg demux+decode pipeline should be used.
-     *
-     * This replaces the old `androidMediaCodecEnabled` which was Android-only. The new pipeline
-     * works on all platforms where the FFmpeg native runtime is available (Android + desktop).
-     *
-     * Defaults to false so that hosts which do not implement it keep the existing behaviour.
-     */
-    val ffmpegPipelineEnabled: Boolean get() = false
-
-    /**
      * Preferred Bilibili CDN mirror host, or null / empty to auto-select by bandwidth probe.
      *
      * When set to a known mirror hostname (e.g. `"upos-sz-mirrorcos.bilivideo.com"`), every

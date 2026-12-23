@@ -17,9 +17,6 @@ import net.minecraft.world.level.chunk.LevelChunk
  * Uses [addToGroup] to place lines on the right side alongside system specs.
  */
 object DreamDisplaysDebugEntry : DebugScreenEntry {
-    private val libvlcVersion: String
-        get() = com.dreamdisplaysx.media.player.util.LibVlcNativesLoader.libvlcVersion ?: "unavailable"
-
     private val ffmpegVersion: String
         get() = com.dreamdisplaysx.media.player.MediaPlayer.ffmpegRuntimeVersion ?: "unavailable"
 
@@ -38,7 +35,6 @@ object DreamDisplaysDebugEntry : DebugScreenEntry {
     ) {
         displayer.addToGroup(groupId, "§bDream DisplaysX §a$modVersion")
         displayer.addToGroup(groupId, "§7Commit: §f$commitId")
-        displayer.addToGroup(groupId, "§7LibVLC: §f$libvlcVersion")
         displayer.addToGroup(groupId, "§7FFmpeg: §f$ffmpegVersion")
         val screenCount = runCatching {
             com.dreamdisplaysx.platform.client.displays.DisplayRegistry.getScreens().size

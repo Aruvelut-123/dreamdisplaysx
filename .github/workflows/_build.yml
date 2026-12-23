@@ -204,10 +204,10 @@ jobs:
   # ========================================================================
   # native natives: downloaded from a GitHub Release produced by the
   # standalone "Build Natives" workflow (natives.yml), which collects the
-  # official LibVLC runtime for the client-side libvlc players. Building the
-  # 7-platform bundles on every CI run would be wasteful since the sources
-  # never change between builds. Run that workflow (workflow_dispatch)
-  # whenever the VLC version or compiler flags change.
+  # FFmpeg runtime the client-side players need. Building the per-platform
+  # bundles on every CI run would be wasteful since the sources never change
+  # between builds. Run that workflow (workflow_dispatch) whenever the FFmpeg
+  # version or compiler flags change.
   # ========================================================================
   download-natives:
     name: Download natives
@@ -257,14 +257,14 @@ jobs:
           echo ""
           echo "Run the 'Build Natives' workflow (.github/workflows/natives.yml)"
           echo "manually (Actions -> Build Natives -> Run workflow) to collect and"
-          echo "publish the 7-platform libvlc native runtime, then re-run this build."
+          echo "publish the per-platform FFmpeg native runtime, then re-run this build."
           exit 1
 
   # ========================================================================
   # Unit tests: every module whose test suite runs green on a bare JDK.
   #
   # `:api`, `:core`, `:util`, `:media:*` and `:platform:client:common` name no
-  # Minecraft, libvlc, GPU or loader type in their test sources, so their tests
+  # Minecraft, GPU or loader type in their test sources, so their tests
   # run on a plain JDK with no version matrix, no natives download and no chisel
   # platform output. They are also where the cheapest regressions live: protocol
   # round-trips, veto dispatch, addon wiring, replay endianness, packet rings,

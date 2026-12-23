@@ -1,17 +1,6 @@
 {
   "version": 2,
   "release_base": "https://github.com/Aruvelut-123/dreamdisplaysx/releases/download/natives-7f303c9-1787719531",
-  "libvlc": {
-    "linux-x64": "libvlc-linux-x64.tar.gz",
-    "linux-aarch64": "libvlc-linux-aarch64.tar.gz",
-    "macos-x64": "libvlc-macos-x64.tar.gz",
-    "macos-aarch64": "libvlc-macos-aarch64.tar.gz",
-    "windows-x86": "libvlc-windows-x86.tar.gz",
-    "windows-x64": "libvlc-windows-x64.tar.gz",
-    "windows-aarch64": "libvlc-windows-aarch64.tar.gz",
-    "android-aarch64": "libvlc-android-aarch64.tar.gz",
-    "android-x64": "libvlc-android-x64.tar.gz"
-  },
   "ffmpeg": {
     "linux-x64": "ffmpeg-linux-x64.tar.gz",
     "linux-aarch64": "ffmpeg-linux-aarch64.tar.gz",

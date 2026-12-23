@@ -69,7 +69,7 @@ internal object FfmpegNatives {
             if (dir == null) {
                 logger.info(
                     "No extracted FFmpeg runtime ({} unset or empty); " +
-                        "the libvlc video path stays in charge",
+                        "FFmpeg playback will be unavailable",
                     NativesDownloader.FFMPEG_DIR_PROPERTY,
                 )
                 return false

@@ -729,16 +729,13 @@ Rules:
 - **`backendName` and the frame sinks are the only mutable/shared surface**; the three sinks are `var`
   set by `MediaPlayer` from any thread, everything else is a method call.
 
-## Optional FFmpeg playback pipeline (cross-platform, opt-in)
+## FFmpeg playback pipeline (the only backend)
 
-A second, standalone decode path sits beside libvlc: `FfmpegDemuxer` reads packets, `FfmpegSession`
-drives `AndroidMediaCodecHwSolver` to decode them, and the result is published as packed BGRA. It is
-gated by the client config key `enable-ffmpeg-pipeline` (**default `false`**) and exposed to the media
-module as `PlaybackConfig.ffmpegPipelineEnabled`.
-
-The switch used to be called `enable-android-mediacodec` and was Android-only; it is now
-cross-platform. On Android the hardware rung is FFmpeg's `mediacodec` backend; on desktop it is the
-standalone FFmpeg hardware decoders.
+`FfmpegDemuxer` reads packets, `FfmpegSession` drives `AndroidMediaCodecHwSolver` to decode them,
+and the result is published as packed BGRA. `FfmpegSession` also owns audio and the master clock.
+libvlc has been removed: there is no config switch any more, and no second backend to fall back to.
+On Android the hardware rung is FFmpeg's `mediacodec` backend; on desktop it is the standalone
+FFmpeg hardware decoders.
 
 Rules that cost real debugging time and must not be undone:
 - **Desktop hardware decoders are NOT libvlc's hwaccel names.** libvlc takes `-hwaccel cuda|qsv|vaapi|…`
@@ -784,10 +781,6 @@ Rules that cost real debugging time and must not be undone:
   `av_packet_from_data`; handing over an unpadded array reads past the heap.
 - **`ndk_codec=1` is mandatory here.** The JNI backend needs `android.media.MediaCodec`, which does not exist on
   Pojav/Zalith game JVMs (desktop OpenJDK, no `android.jar`), so only the NDK `AMediaCodec` path can work.
-- **The switch lives on `PlaybackConfig`, not on the client `Config`.** `MediaPlayer` only sees the media-facing
-  interface; reading `env.config.enableFfmpegPipeline` there is an unresolved reference and fails the whole
-  `:media:player` compile. New media-level switches go through `PlaybackConfig` with a default so that other hosts
-  (and any addon backend) keep compiling.
 - **The decoder name is chosen, not hard-coded.** `FfmpegHwBackendPolicy` owns the candidate chain
   (`<codec>_mediacodec → <codec>` on Android; `<codec>_cuvid/_qsv/_d3d11va/_dxva2/_mf → <codec>` on Windows,
   `<codec>_videotoolbox → <codec>` on macOS, `<codec>_cuvid/_vaapi/_v4l2m2m → <codec>` on Linux), the

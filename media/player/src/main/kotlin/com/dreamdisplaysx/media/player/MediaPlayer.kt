@@ -15,11 +15,7 @@ import com.dreamdisplaysx.api.security.policy.MediaHosts
 import com.dreamdisplaysx.media.player.MediaPlayer.Companion.INIT_EXECUTOR
 import com.dreamdisplaysx.media.player.events.PlayerEvents
 import com.dreamdisplaysx.media.player.ffmpeg.FfmpegCodecScheduler
-import com.dreamdisplaysx.media.player.ffmpeg.FfmpegPcmSinks
 import com.dreamdisplaysx.media.player.ffmpeg.FfmpegSession
-import com.dreamdisplaysx.media.player.managers.LibVlcSessionManager
-import com.dreamdisplaysx.media.player.session.CompositeSession
-import com.dreamdisplaysx.media.player.session.FfmpegVideoOwnership
 import com.dreamdisplaysx.media.player.session.PlaybackSession
 import com.dreamdisplaysx.media.player.managers.StatsReporter
 import com.dreamdisplaysx.media.player.managers.WarmTrack
@@ -195,7 +191,7 @@ class MediaPlayer(
     private val terminated = AtomicBoolean(false)
 
     /** Released once [stop]'s teardown ([doStop]) has fully completed, for callers that must not
-     *  overlap two native players on one display (Android TLS-destructor UAF, see LibVlcSessionManager). */
+     *  overlap two native players on one display. */
     private val stoppedLatch = java.util.concurrent.CountDownLatch(1)
 
     /** Restart pending? (set when a stall recovery is requested while one is already in progress). */
@@ -268,144 +264,24 @@ class MediaPlayer(
     /** Set when a resolve was asked for while one was already running; runs exactly once afterward. */
     private val initQueued = AtomicBoolean(false)
 
-    /** Session backend for this player. Typed as the contract, not the libvlc implementation, so a
-     *  second backend (the FFmpeg demux/decode pipeline) can be dropped in without touching the
-     *  ~37 call sites below. Replaced once by [switchToLibVlcFallback] when an FFmpeg session
-     *  cannot start. */
+    /** Session backend for this player. The FFmpeg session is the only implementation. */
     @Volatile
     private var sessionManager: PlaybackSession = createSession()
 
     /**
-     * 按配置拼出本次播放的后端编排。
-     *
-     * 多数情况下这里只返回一个 libvlc 会话，行为和迁移前完全一致。只有 Android、开启了 FFmpeg
-     * 视频管线、且允许硬解时，才会返回 `CompositeSession`：视频交给 FFmpeg，音频与主时钟仍由
-     * libvlc 承担（判据与理由见 [FfmpegVideoOwnership]）。
-     *
-     * 两条后端的分工在这里就固定下来，而不是在运行期反复询问：后端一旦以"只出声音"启动，
-     * 中途再切成"也出画面"需要重建 vmem 回调，那是重新打开一次媒体才能做到的事。
-     */
-    private fun createSession(): PlaybackSession {
-        val plan = FfmpegVideoOwnership.plan(
-            ffmpegRequested = env.config.ffmpegPipelineEnabled,
-            isAndroid = OsInfo.isAndroid,
-            hwAccelEnabled = env.config.useHwAccel,
-            // 「有没有设备实现」，不是「能不能打开设备」——后者是运行期问题（无声卡、
-            // 被独占、Pojav 的 JVM 没有 android.jar），由 FfmpegAudioOutput.open() 自己
-            // 降级为静音，不该让编排回退到 libvlc（否则没有音频类的宿主永远用不上
-            // FFmpeg 视频解码）。
-            audioSinkAvailable = FfmpegPcmSinks.isSupported,
-        )
-        if (!plan.videoIsFfmpeg) {
-            if (plan.isSplit) logger.warn("$debugLabel unsupported split plan: $plan")
-            return createLibVlcSession()
-        }
-
-        if (!plan.isSplit) {
-            // 视频和音频都在 FFmpeg：一个会话全包，不需要 CompositeSession。
-            logger.info("$debugLabel video and audio will both be handled by FFmpeg")
-            return FfmpegSession(
-                debugLabel = debugLabel,
-                clock = clock,
-                renderExecutor = env.renderExecutor,
-                uploaderFactory = env.uploaderFactory,
-                useHwAccel = env.config.useHwAccel,
-                onStreamEnd = ::handleStreamEnd,
-                dspStage = audioStage,
-            )
-        }
-
-        logger.info("$debugLabel video will be decoded by FFmpeg; audio and clock stay on libvlc")
-        return CompositeSession(
-            video = FfmpegSession(
-                debugLabel = debugLabel,
-                clock = clock,
-                renderExecutor = env.renderExecutor,
-                uploaderFactory = env.uploaderFactory,
-                useHwAccel = env.config.useHwAccel,
-                onStreamEnd = ::handleStreamEnd,
-                dspStage = audioStage,
-            ),
-            // 只出声音：不装 vmem 回调，也不等首帧（那两件事都由视频后端负责）。
-            audio = LibVlcSessionManager(
-                debugLabel = "$debugLabel/audio",
-                clock = clock,
-                events = events,
-                terminated = terminated,
-                getTextureSize = { host.textureWidth to host.textureHeight },
-                getStretchMode = { stretchMode },
-                onStreamEnd = { stderr, normalEos -> handleAudioOnlyStreamEnd(stderr, normalEos) },
-                onQualitySwitchAborted = { appliedAnyway -> handleQualitySwitchAborted(appliedAnyway) },
-                renderExecutor = env.renderExecutor,
-                uploaderFactory = env.uploaderFactory,
-                gpuYuvActive = env.config.gpuYuvActive,
-                useHwAccel = env.config.useHwAccel,
-                audioStage = audioStage,
-                videoSinkEnabled = false,
-            ),
-        )
-    }
-
-    /** A full libvlc session, used both by the default plan and as the FFmpeg start-failure fallback. */
-    private fun createLibVlcSession(): LibVlcSessionManager =
-        LibVlcSessionManager(
+     * 创建本次播放的会话。迁移完成后只有 FFmpeg 一个后端：解封装、解码、发布、音频与主时钟
+     * 全在 `FfmpegSession` 里。
+     * */
+    private fun createSession(): PlaybackSession =
+        FfmpegSession(
             debugLabel = debugLabel,
             clock = clock,
-            events = events,
-            terminated = terminated,
-            getTextureSize = { host.textureWidth to host.textureHeight },
-            getStretchMode = { stretchMode },
-            onStreamEnd = ::handleStreamEnd,
-            onQualitySwitchAborted = { appliedAnyway -> handleQualitySwitchAborted(appliedAnyway) },
             renderExecutor = env.renderExecutor,
             uploaderFactory = env.uploaderFactory,
-            gpuYuvActive = env.config.gpuYuvActive,
             useHwAccel = env.config.useHwAccel,
-            audioStage = audioStage,
+            onStreamEnd = ::handleStreamEnd,
+            dspStage = audioStage,
         )
-
-    /**
-     * Replaces an FFmpeg-backed session with a plain libvlc one after its [PlaybackSession.start]
-     * failed (native runtime missing, demuxer/decode chain exhausted, first-frame timeout).
-     *
-     * The failed session is torn down first so two native pipelines never own the same display.
-     * Frame sinks and the current volume are carried over because they were configured before the
-     * start attempt and the new session starts without them.
-     *
-     * @return true when the player now owns a libvlc session and the caller should retry the start
-     */
-    private fun switchToLibVlcFallback(): Boolean {
-        if (sessionManager.backendName == "libvlc") return false
-        logger.warn("$debugLabel FFmpeg session failed to start; falling back to libvlc")
-        val sinks = Triple(popoutFrameSink, previewFrameSink, ambientLightSink)
-        runCatching { sessionManager.stop() }
-        runCatching { sessionManager.cleanup() }
-        // The replacement is a brand-new session, so the FFmpeg codec scheduler must stop claiming
-        // the pipeline is in use and the fallback must not be chosen again by the next start.
-        FfmpegCodecScheduler.reset()
-        val fallback = createLibVlcSession()
-        fallback.popoutFrameSink = sinks.first
-        fallback.previewFrameSink = sinks.second
-        fallback.ambientLightSink = sinks.third
-        fallback.setVolume(volume.currentEffective())
-        sessionManager = fallback
-        return true
-    }
-
-    /**
-     * 拆分播放时，音频会话自己的结束事件。
-     *
-     * 它**不能**直接走 [handleStreamEnd]：音频轨道往往比视频短（Bilibili 的 DASH 音轨就是
-     * 典型），音频先到头是常态而不是播放结束。转成正常结束会让视频刚播几秒就"播完了"。
-     * 真正的结束由视频后端判定。
-     */
-    private fun handleAudioOnlyStreamEnd(stderr: String, normalEos: Boolean) {
-        if (!normalEos) {
-            logger.warn("$debugLabel audio backend reported an error: $stderr")
-        } else if (MediaPlayer.DEBUG) {
-            logger.debug("$debugLabel audio rendition reached its end (video continues)")
-        }
-    }
 
     private val controlExecutor = Executors.newSingleThreadExecutor { daemon(it, "MediaPlayer-ctrl") }
     private val initCallbacks = CopyOnWriteArrayList<() -> Unit>()
@@ -472,7 +348,7 @@ class MediaPlayer(
     @Volatile
     private var pendingQualityRollback: QualityRollback? = null
 
-    /** Frame sinks configured before the session started, carried across a libvlc fallback. */
+    /** Frame sinks configured before the session started. */
     @Volatile
     private var popoutFrameSink: ((ByteBuffer, Int, Int, FramePixelFormat) -> Unit)? = null
     @Volatile
@@ -1158,7 +1034,7 @@ class MediaPlayer(
         activeVideoUrl = probedStreamSet.currentVideo.url
 
         // 探测 FFmpeg 管线是否可用（Android 走 MediaCodec 桥，桌面走软/硬解链）
-        FfmpegCodecScheduler.probeAndSet(env.config.ffmpegPipelineEnabled)
+        FfmpegCodecScheduler.probeAndSet()
         try {
             val started = sessionManager.start(
                 probedStreamSet,
@@ -1166,17 +1042,13 @@ class MediaPlayer(
                 lastQuality,
             )
             if (!started) {
-                if (switchToLibVlcFallback() && sessionManager.start(probedStreamSet, offsetNanos, lastQuality)) {
-                    logger.warn("$debugLabel libvlc fallback started playback.")
-                } else {
-                    logger.error("$debugLabel Media session did not start.")
-                    state.set(PlaybackState.ERROR)
-                    host.mediaError = DreamMediaException.Network(
-                        "Could not start media playback.",
-                        isFatal = true,
-                    )
-                    return
-                }
+                logger.error("$debugLabel Media session did not start.")
+                state.set(PlaybackState.ERROR)
+                host.mediaError = DreamMediaException.Network(
+                    "Could not start media playback.",
+                    isFatal = true,
+                )
+                return
             }
         } catch (e: Exception) {
             // startStreams runs on the control executor (via safeExecute), which only guards
@@ -1184,14 +1056,10 @@ class MediaPlayer(
             // by the executor and never reach the UI. Surface it so the display shows the error
             // (red) state instead of hanging on the loading placeholder forever.
             logger.error("$debugLabel Failed to start media session: ${e.message}")
-            if (switchToLibVlcFallback() && runCatching { sessionManager.start(probedStreamSet, offsetNanos, lastQuality) }.getOrDefault(false)) {
-                logger.warn("$debugLabel libvlc fallback started playback after exception.")
-            } else {
-                state.set(PlaybackState.ERROR)
-                host.mediaError = e as? DreamMediaException
-                    ?: DreamMediaException.Decode(e.message ?: "failed to start media session", isFatal = true)
-                return
-            }
+            state.set(PlaybackState.ERROR)
+            host.mediaError = e as? DreamMediaException
+                ?: DreamMediaException.Decode(e.message ?: "failed to start media session", isFatal = true)
+            return
         }
         if (sessionManager.isPlaying) {
             state.set(PlaybackState.PLAYING)

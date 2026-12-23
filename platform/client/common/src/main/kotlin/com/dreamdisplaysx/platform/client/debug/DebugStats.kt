@@ -1,6 +1,5 @@
 package com.dreamdisplaysx.platform.client.debug
 
-import com.dreamdisplaysx.media.player.util.LibVlcNativesLoader
 import com.dreamdisplaysx.platform.client.displays.DisplayRegistry
 import com.dreamdisplaysx.util.GeneralUtil
 import net.minecraft.client.resources.language.I18n
@@ -11,10 +10,6 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Thread-safe; called from the render thread (or any thread via [getLines]).
  */
 object DebugStats {
-    /** Cached LibVLC version string, read once (populated by [LibVlcNativesLoader]). */
-    val libvlcVersion: String
-        get() = LibVlcNativesLoader.libvlcVersion ?: "unavailable"
-
     /** FFmpeg runtime version, or `"unavailable"` when the FFmpeg pipeline has not been installed. */
     val ffmpegVersion: String
         get() = com.dreamdisplaysx.media.player.MediaPlayer.ffmpegRuntimeVersion ?: "unavailable"
@@ -35,7 +30,6 @@ object DebugStats {
     fun getLines(): List<String> = buildList {
         add("§bDream DisplaysX §a$modVersion")
         add("§7Commit: §f$commitId")
-        add("§7LibVLC: §f$libvlcVersion")
         add("§7FFmpeg: §f$ffmpegVersion")
         val screenCount = runCatching { DisplayRegistry.getScreens().size }.getOrDefault(0)
         add("Displays: $screenCount active")

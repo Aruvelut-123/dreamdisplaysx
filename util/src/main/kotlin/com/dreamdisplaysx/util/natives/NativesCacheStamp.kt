@@ -5,8 +5,8 @@ package com.dreamdisplaysx.util.natives
  *
  * [NativesDownloader] used to answer only "are the files on disk?" — [NativesDownloader] then
  * reused that cache forever. A user who upgraded the mod across a natives release kept the *old*
- * libvlc binaries, because the file probe succeeded and nothing ever compared releases. The
- * symptom is subtle and ugly: a bug that was fixed by shipping a newer libvlc stays reproducible
+ * runtime binaries, because the file probe succeeded and nothing ever compared releases. The
+ * symptom is subtle and ugly: a bug that was fixed by shipping a newer runtime stays reproducible
  * for existing users while a clean install behaves correctly.
  *
  * The fix is a stamp file written next to the binaries, holding the release tag the cache came
@@ -17,7 +17,7 @@ package com.dreamdisplaysx.util.natives
  */
 object NativesCacheStamp {
 
-    /** Name of the stamp file, written inside the platform's `libvlc/` directory. */
+    /** Name of the stamp file, written inside the platform's `ffmpeg/` directory. */
     const val FILE_NAME = "natives-stamp.txt"
 
     /**

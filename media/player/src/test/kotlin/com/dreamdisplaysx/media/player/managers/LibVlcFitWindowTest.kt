@@ -1,6 +1,7 @@
 package com.dreamdisplaysx.media.player.managers
 
 import com.dreamdisplaysx.api.media.model.StretchMode
+import com.dreamdisplaysx.media.player.pipeline.VideoFitGeometry
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -20,10 +21,10 @@ import kotlin.test.assertTrue
 class LibVlcFitWindowTest {
 
     private fun crop(srcW: Int, srcH: Int, dstW: Int, dstH: Int) =
-        LibVlcSessionManager.fitWindow(StretchMode.CROP, srcW, srcH, dstW, dstH)
+        VideoFitGeometry.fitWindow(StretchMode.CROP, srcW, srcH, dstW, dstH)
 
     private fun letterbox(srcW: Int, srcH: Int, dstW: Int, dstH: Int) =
-        LibVlcSessionManager.fitWindow(StretchMode.LETTERBOX, srcW, srcH, dstW, dstH)
+        VideoFitGeometry.fitWindow(StretchMode.LETTERBOX, srcW, srcH, dstW, dstH)
 
     @Test
     fun `crop always covers the destination and overflows symmetrically`() {
@@ -62,7 +63,7 @@ class LibVlcFitWindowTest {
             for (srcW in listOf(1, 2, 3, 360, 2560)) {
                 for (srcH in listOf(1, 2, 3, 202, 1442)) {
                     for ((dstW, dstH) in listOf(1 to 1, 2 to 2, 360 to 360, 1080 to 1080)) {
-                        val win = LibVlcSessionManager.fitWindow(mode, srcW, srcH, dstW, dstH)
+                        val win = VideoFitGeometry.fitWindow(mode, srcW, srcH, dstW, dstH)
                         assertTrue(win.fitW >= 1, "$mode ${srcW}x$srcH -> ${dstW}x$dstH gave $win")
                         assertTrue(win.fitH >= 1, "$mode ${srcW}x$srcH -> ${dstW}x$dstH gave $win")
                     }
@@ -74,11 +75,11 @@ class LibVlcFitWindowTest {
     @Test
     fun `degenerate sizes fall back to the destination instead of dividing by zero`() {
         for (mode in listOf(StretchMode.LETTERBOX, StretchMode.CROP, StretchMode.STRETCH)) {
-            assertEquals(LibVlcSessionManager.FitWindow(1080, 1080, 0, 0),
-                LibVlcSessionManager.fitWindow(mode, 0, 1442, 1080, 1080))
+            assertEquals(VideoFitGeometry.FitWindow(1080, 1080, 0, 0),
+                VideoFitGeometry.fitWindow(mode, 0, 1442, 1080, 1080))
             // dstW=0: 退化的是“目的地”这一侧，回退到目的地本身（0 x 1080），而不是去算一个商。
-            assertEquals(LibVlcSessionManager.FitWindow(0, 1080, 0, 0),
-                LibVlcSessionManager.fitWindow(mode, 2560, 1442, 0, 1080))
+            assertEquals(VideoFitGeometry.FitWindow(0, 1080, 0, 0),
+                VideoFitGeometry.fitWindow(mode, 2560, 1442, 0, 1080))
         }
     }
 }

@@ -2,12 +2,10 @@
 #
 # Builds native runtimes from source and publishes them as a GitHub Release:
 #
-#   libvlc — the official VideoLAN runtime (libvlc.dll / .so / .dylib + plugins).
-#            Still required for audio output and the playback clock while the
-#            FFmpeg video pipeline owns decoding.
 #   ffmpeg — FFmpeg built from upstream source (libavcodec / libavformat /
-#            libavutil / swscale / swresample / swresample + the JavaCPP JNI shims).
+#            libavutil / swscale / swresample + the JavaCPP JNI shims).
 #            Uses FFmpeg 8.1.2 with all hardware acceleration backends enabled.
+#            The FFmpeg runtime is the only playback backend now; libvlc was removed.
 #
 # Trigger: manual (workflow_dispatch). The release tag is auto-generated from
 # the commit SHA and timestamp, and the tag marker file
@@ -31,89 +29,11 @@ env:
   # bytedeco's JavaCPP JNI shims (libjniavcodec.so etc.), which are linked against
   # one FFmpeg ABI. FFmpeg 8.x -> libavcodec.so.62 -> shims from 8.1.2-1.5.14.
   # FFmpeg 9.x -> libavcodec.so.63, and bytedeco publishes no 9.x preset yet, so
-  # bumping this alone makes the FFmpeg path fail to dlopen and fall back to
-  # libvlc at runtime. Bump only together with the bytedeco version.
+  # bumping this alone makes the FFmpeg path fail to dlopen at runtime.
+  # Bump only together with the bytedeco version.
   FFMPEG_VER: 8.1.2
 
 jobs:
-  libvlc:
-    name: libvlc ${{ matrix.libvlc.platform }}
-    runs-on: ${{ matrix.libvlc.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        libvlc:
-          - { platform: linux-x64,      os: Linux,   arch: x86_64,  runner: ubuntu-latest,           msystem: '' }
-          - { platform: linux-aarch64,  os: Linux,   arch: aarch64, runner: ubuntu-24.04-arm,        msystem: '' }
-          - { platform: macos-x64,      os: Mac,     arch: x86_64,  runner: macos-15-intel,          msystem: '' }
-          - { platform: macos-aarch64,  os: Mac,     arch: aarch64, runner: macos-15,                msystem: '' }
-          - { platform: windows-x86,    os: Windows, arch: x86,     runner: windows-latest,          msystem: MINGW32 }
-          - { platform: windows-x64,    os: Windows, arch: x86_64,  runner: windows-latest,          msystem: MINGW64 }
-          - { platform: windows-aarch64,os: Windows, arch: aarch64, runner: windows-11-arm,          msystem: CLANGARM64 }
-          # Android: pulls the official org.videolan.android:libvlc-all Maven
-          # AAR (monolithic libvlc.so) and renames libc++ to a unique SONAME;
-          # pure download+extract+patchelf, any runner works.
-          - { platform: android-aarch64, os: Android, arch: aarch64, runner: ubuntu-latest,          msystem: '' }
-          - { platform: android-x64,     os: Android, arch: x86_64,  runner: ubuntu-latest,          msystem: '' }
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6.0.3
-        with:
-          fetch-depth: 1
-
-      - name: Cache libvlc build
-        uses: actions/cache@v4.2.3
-        with:
-          path: native/libvlc/.build-cache
-          # Covers both version knobs: VLC_VER (desktop archives) and
-          # LIBVLC_ALL_VER (the Android Maven AAR). Bumping either must
-          # invalidate the entry. Note: build.sh currently writes nothing
-          # into .build-cache, so this step is a no-op today.
-          key: libvlc-${{ matrix.libvlc.platform }}-vlc3.0.22-android3.7.7
-          restore-keys: |
-            libvlc-${{ matrix.libvlc.platform }}-
-            libvlc-
-
-      - name: Setup MSYS2 (Windows)
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: ${{ matrix.libvlc.msystem }}
-          update: false
-
-      - name: Build libvlc native runtime from source (Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          export OUT_DIR="$PWD/native-artifact/libvlc/${{ matrix.libvlc.platform }}"
-          bash native/libvlc/build.sh ${{ matrix.libvlc.os }} ${{ matrix.libvlc.arch }}
-
-      - name: Build libvlc native runtime from source
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          export OUT_DIR="$PWD/native-artifact/libvlc/${{ matrix.libvlc.platform }}"
-          bash native/libvlc/build.sh ${{ matrix.libvlc.os }} ${{ matrix.libvlc.arch }}
-
-      - name: Package libvlc native runtime
-        shell: bash
-        run: |
-          tar czf "libvlc-${{ matrix.libvlc.platform }}.tar.gz" \
-            -C native-artifact/libvlc/${{ matrix.libvlc.platform }} .
-
-      - name: Upload packaged libvlc native runtime
-        uses: actions/upload-artifact@v7.0.1
-        with:
-          name: libvlc-${{ matrix.libvlc.platform }}
-          path: libvlc-${{ matrix.libvlc.platform }}.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
   ffmpeg:
     name: ffmpeg ${{ matrix.ffmpeg.platform }}
     # Each target runs on a runner appropriate for the platform (native or cross-compile).
@@ -273,7 +193,7 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [ libvlc, ffmpeg ]
+    needs: [ ffmpeg ]
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.gen_tag.outputs.tag }}
@@ -294,7 +214,7 @@ jobs:
       - name: Download all native archives
         uses: actions/download-artifact@v8.0.1
         with:
-          pattern: '{libvlc,ffmpeg}-*'
+          pattern: 'ffmpeg-*'
           path: native-archives
           merge-multiple: true
 
@@ -307,9 +227,8 @@ jobs:
           tag_name: ${{ steps.gen_tag.outputs.tag }}
           name: Natives ${{ steps.gen_tag.outputs.tag }}
           body: >
-            Pre-built native libraries: the official LibVLC runtime (9 target
-            platforms: 7 desktop + Android arm64/x86_64) and FFmpeg 8.1.2 built
-            from source (9 target platforms including Windows ARM64).
+            Pre-built native libraries: FFmpeg 8.1.2 built from source
+            (9 target platforms including Windows ARM64).
           files: native-archives/*.tar.gz
           fail_on_unmatched_files: true
           draft: false

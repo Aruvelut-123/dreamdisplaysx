@@ -37,12 +37,8 @@ object DreamPlaybackEnvironment : PlaybackEnvironment {
         /** Active GPU YUV render type. */
         override val gpuYuvActive: Boolean get() = DisplayYuvRenderTypes.active
 
-        /** Hardware-accelerated decode candidates — libvlc auto-detects internally. */
+        /** Hardware-accelerated decode candidates — the FFmpeg policy picks them internally. */
         override val hwAccelCandidates: List<String> get() = emptyList()
-
-        /** Opt-in switch for the standalone FFmpeg demux+decode pipeline (all platforms). */
-        override val ffmpegPipelineEnabled: Boolean
-            get() = ClientStateManager.config.enableFfmpegPipeline
 
         /** Preferred Bilibili CDN mirror host, or auto-select by probe when unset / `"auto"`. */
         override val bilibiliCdnMirror: String? get() =

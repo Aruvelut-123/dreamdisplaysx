@@ -24,12 +24,9 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 视频：解封装走 [FfmpegDemuxer]，解码后端由 [FfmpegHwBackendPolicy] 选（硬解失败
  * 经 [FfmpegCodecScheduler.reportFailure] 降级到同编码的软解），成品是打包 BGRA，经
- * [FrameSurface] 交给渲染线程。这正是 libvlc 会话里 `FrameSurface` 那段所做的工作，
- * 所以两条后端共用同一条上传通路，`updateFrame` / `textureFilled` 的行为天然一致。
+ * [FrameSurface] 交给渲染线程。
  *
- * 音频：本会话**也**承载音频（[FfmpegAudioDecoder] → [FfmpegAudioOutput]）。既然
- * `FfmpegPcmSinks.isSupported` 在所有受支持平台都为 true，`FfmpegVideoOwnership.plan()`
- * 就不会再拆出 libvlc 音频后端，本类必须自己把声音放出来，否则就是「有画面、无声音」。
+ * 音频：本会话也承载音频（[FfmpegAudioDecoder] → [FfmpegAudioOutput]），并负责主时钟。
  * DASH 那种「视频 URL + 音频 URL」分离的源会再开一个纯音频 [FfmpegDemuxer]，
  * 由独立线程读取，见 [resolveAudioSource] / [startAudioThread]。
  *
@@ -81,8 +78,8 @@ internal class FfmpegSession(
     // ── 帧发布 ──────────────────────────────────────────────────────────────
 
     /**
-     * 与 libvlc 会话共用的上传面。像素格式固定 BGRA32：解码器已经把硬解 surface 拷回
-     * 系统内存并用 `sws_scale` 打包成 BGRA，与 libvlc 的 vmem 输出落在同一条上传路径上。
+     * 帧上传面。像素格式固定 BGRA32：解码器已经把硬解 surface 拷回系统内存并用
+     * `sws_scale` 打包成 BGRA。
      */
     @Volatile
     private var surface = FrameSurface(debugLabel, uploaderFactory, FramePixelFormat.BGRA32)
@@ -444,7 +441,7 @@ internal class FfmpegSession(
      * 返回 true 意味着第一个帧已经交给 [FrameSurface]，调用方可以认为有画面了。
      *
      * 硬解打不开时会问 [FfmpegCodecScheduler.reportFailure] 要下一档并重试，
-     * 一直到链尾；链尾仍失败才返回 false（上层据此整体回退，例如交给 libvlc）。
+     * 一直到链尾；链尾仍失败才返回 false（上层据此报错）。
      */
     override fun start(streamSet: ActiveStreams, offsetNanos: Long, lastQuality: Int): Boolean {
         if (released.get()) return false
@@ -666,7 +663,7 @@ internal class FfmpegSession(
      *
      * 四种「不出声音」的情况都在这里安静地结束，且**都不影响视频**：
      *  - 源里没有音频流（静音视频、部分直播分片）；
-     *  - 本平台没有 PCM 设备（Android 在阶段 3 之前就是这种，音频仍归 libvlc）；
+     *  - 本平台没有 PCM 设备；
      *  - 解码器打不开（不认识的编码、缺解码器）；
      *  - 设备打不开（无声卡、被独占）。
      *
@@ -1726,7 +1723,7 @@ internal class FfmpegSession(
      */
     override fun verifyVolume() = Unit
 
-    /** 暖轨道池是 libvlc 专用的预开播放器机制；FFmpeg 侧没有对应物。 */
+    /** 暖轨道池是旧播放器的预开机制；FFmpeg 侧没有对应物。 */
     override fun setWarmAudioTracks(tracks: List<WarmTrack>) = Unit
 
     /**
@@ -1924,7 +1921,7 @@ internal class FfmpegSession(
         /** 解码线程退出等待上限，防止 join 把控制线程永久挂住。 */
         const val THREAD_JOIN_TIMEOUT_MS = 5_000L
 
-        /** 显示时刻选择的容差（40ms ≈ 25fps），与 libvlc 会话取值一致。 */
+        /** 显示时刻选择的容差（40ms ≈ 25fps）。 */
         const val DISPLAY_SYNC_FRAME_NS = 40_000_000L
 
         /** 浏览器形状 UA，CDN 防盗链会拒绝默认 UA。 */

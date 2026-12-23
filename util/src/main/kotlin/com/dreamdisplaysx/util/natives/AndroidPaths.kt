@@ -17,7 +17,7 @@ import java.io.File
  * Android treats the app **cache** directory as disposable: the system trims it under storage
  * pressure and launchers (Zalith Launcher 2 in particular) clear it on exit. `java.io.tmpdir`
  * usually points straight into that cache dir, so caching the LibVLC runtime there meant every
- * clean-up forced a full re-download — reported as "ZL2 clears its cache and libvlc has to be
+ * clean-up forced a full re-download — reported as "ZL2 clears its cache and the natives have to be
  * downloaded again". [nativesCacheRoot] therefore prefers the app-internal **files** directory,
  * which Android never trims automatically, and only falls back to the cache when nothing else
  * is writable.
@@ -130,7 +130,7 @@ object AndroidPaths {
     /**
      * The `logs` directory the game itself writes `latest.log` into, best first.
      *
-     * This is what requirement "put the libvlc log next to Minecraft's own logs" needs: the mod log
+     * This is what requirement "put the mod log next to Minecraft's own logs" needs: the mod log
      * must sit in the same folder the launcher's log viewer already reads. The candidate that
      * *already* contains a `latest.log` wins, because that is the only proof the directory is the
      * live one and not a stale `versions/<name>` sibling.
