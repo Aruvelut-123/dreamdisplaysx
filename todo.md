@@ -6,7 +6,7 @@
 - [ ] If EOF crashes persist, add temporary native instrumentation for JNA/VLC pthread-key creation and destructor order.
 - [ ] Find why keyword search returns nothing on Forge: `SuggestionsController.runSearch` calls `BilibiliApi` directly, so the cause is not the Forge networking layer.
 - [ ] Smoke-test the display hotkeys in `Options -> Controls` with runClient on Fabric/NeoForge/Forge: the four catalog bindings should appear under their own categories, be rebindable, and stay unbound by default. Compile-only verification so far (no JVM-only seam).
-- [ ] Extend the CI `unit-test` job to `:platform:client:common:test` once `./gradlew :platform:client:common:test` has been seen green somewhere — `ModKeyMappingsTest`/`DisplayHotkeysTest` currently never run in CI.
+- [x] Extended the CI `unit-test` job to the whole bare-JDK set: `:util`, `:media:runtime`, `:media:source`, `:media:audio`, `:media:player` and `:platform:client:common` (including `ModKeyMappingsTest`/`DisplayHotkeysTest` and `GuiSpriteAssetsTest`, whose sprite paths were missing the `src/main/resources` segment).
 - [ ] Build and run the Windows FFmpeg JavaCPP JNI shims on windows-x86, windows-x86_64 and windows-aarch64, including the runtime smoke test.
 - [ ] Smoke-test the opt-in FFmpeg audio path on a real device: switch between two audio tracks in one container, and open a Bilibili DASH display (separate audio URL) to confirm it is not silent. The native demuxer/decoder/PCM chain has no JVM seam, so `FfmpegAudioSourcePolicyTest` only pins the "which input" decision.
 - [ ] FFmpeg replay cache: verify `FfmpegSession.startReplayVideoOnly()`/`attachLiveAfterReplay()` on a real display unload/reappear (packet window + PCM tail).

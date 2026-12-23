@@ -17,12 +17,12 @@ class GuiSpriteAssetsTest {
     fun `every platform ships real gui sprite pngs`() {
         val root = findRepoRoot()
         val sprites = listOf(
-            "fabric/assets/dreamdisplaysx/textures/gui/sprites/widgets/panel.png",
-            "fabric/assets/dreamdisplaysx/textures/gui/sprites/widgets/dropdown.png",
-            "neoforge/assets/dreamdisplaysx/textures/gui/sprites/widgets/panel.png",
-            "neoforge/assets/dreamdisplaysx/textures/gui/sprites/widgets/dropdown.png",
-            "forge/assets/dreamdisplaysx/textures/gui/sprites/widgets/panel.png",
-            "forge/assets/dreamdisplaysx/textures/gui/sprites/widgets/dropdown.png",
+            "fabric/src/main/resources/assets/dreamdisplaysx/textures/gui/sprites/widgets/panel.png",
+            "fabric/src/main/resources/assets/dreamdisplaysx/textures/gui/sprites/widgets/dropdown.png",
+            "neoforge/src/main/resources/assets/dreamdisplaysx/textures/gui/sprites/widgets/panel.png",
+            "neoforge/src/main/resources/assets/dreamdisplaysx/textures/gui/sprites/widgets/dropdown.png",
+            "forge/src/main/resources/assets/dreamdisplaysx/textures/gui/sprites/widgets/panel.png",
+            "forge/src/main/resources/assets/dreamdisplaysx/textures/gui/sprites/widgets/dropdown.png",
         )
         sprites.forEach { relative ->
             val file = File(root, "platform/client/$relative")

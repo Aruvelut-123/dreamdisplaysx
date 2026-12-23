@@ -261,19 +261,19 @@ jobs:
           exit 1
 
   # ========================================================================
-  # Unit tests: pure-JVM modules only.
+  # Unit tests: every module whose test suite runs green on a bare JDK.
   #
-  # `:api` and `:core` name no Minecraft, libvlc, GPU or loader type, so their
-  # tests run on a bare JDK with no version matrix, no natives download and no
-  # chisel platform output. They are also where the cheapest regressions live:
-  # protocol round-trips, veto dispatch, addon wiring.
+  # `:api`, `:core`, `:util`, `:media:*` and `:platform:client:common` name no
+  # Minecraft, libvlc, GPU or loader type in their test sources, so their tests
+  # run on a plain JDK with no version matrix, no natives download and no chisel
+  # platform output. They are also where the cheapest regressions live: protocol
+  # round-trips, veto dispatch, addon wiring, replay endianness, packet rings,
+  # GUI sprite assets and the client hotkey catalog.
   #
-  # Deliberately NOT included yet: `:util`, `:media:*`, `:platform:*`. Those
-  # modules carry test sources too (~83 test files across the repo), but none of
-  # them had ever been executed — there was no test job at all — so switching
-  # them on blind would land a red CI on pre-existing breakage unrelated to the
-  # change under review. Extend the task list one module at a time, after each
-  # has been run green locally with `./gradlew :<module>:test`.
+  # Deliberately NOT included: `:platform:server` (its test sources use the
+  # Paper/loader runtime and only resolve on a pinned active Stonecutter
+  # version), `:native` (needs an Android NDK) and the client loader modules
+  # (Fabric/NeoForge/Forge tests need the Minecraft runtime classes).
   # ========================================================================
   unit-test:
     name: Unit tests
@@ -307,6 +307,12 @@ jobs:
           ./gradlew \
             :api:test \
             :core:test \
+            :util:test \
+            :media:runtime:test \
+            :media:source:test \
+            :media:audio:test \
+            :media:player:test \
+            :platform:client:common:test \
             --no-daemon
         env:
           GRADLE_OPTS: -Dorg.gradle.daemon=false -Xmx4G
@@ -321,6 +327,9 @@ jobs:
           path: |
             api/build/reports/tests/
             core/build/reports/tests/
+            util/build/reports/tests/
+            media/*/build/reports/tests/
+            platform/client/common/build/reports/tests/
           if-no-files-found: ignore
           retention-days: 7
 
