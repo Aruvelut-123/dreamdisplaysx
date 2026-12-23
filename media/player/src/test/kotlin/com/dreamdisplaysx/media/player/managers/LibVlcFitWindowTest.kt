@@ -76,7 +76,8 @@ class LibVlcFitWindowTest {
         for (mode in listOf(StretchMode.LETTERBOX, StretchMode.CROP, StretchMode.STRETCH)) {
             assertEquals(LibVlcSessionManager.FitWindow(1080, 1080, 0, 0),
                 LibVlcSessionManager.fitWindow(mode, 0, 1442, 1080, 1080))
-            assertEquals(LibVlcSessionManager.FitWindow(1080, 1080, 0, 0),
+            // dstW=0: 退化的是“目的地”这一侧，回退到目的地本身（0 x 1080），而不是去算一个商。
+            assertEquals(LibVlcSessionManager.FitWindow(0, 1080, 0, 0),
                 LibVlcSessionManager.fitWindow(mode, 2560, 1442, 0, 1080))
         }
     }

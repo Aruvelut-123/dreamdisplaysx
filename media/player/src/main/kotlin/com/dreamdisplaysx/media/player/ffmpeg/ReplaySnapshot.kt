@@ -62,7 +62,9 @@ internal object ReplaySnapshot {
         dos.writeByte(VERSION)
         dos.writeInt(Integer.reverseBytes(width))
         dos.writeInt(Integer.reverseBytes(height))
-        dos.writeShort(codecBytes.size)
+        // u16 小端（decode 的 u16() 读的是小端）；DataOutputStream.writeShort 是大端，得自己写。
+        dos.writeByte(codecBytes.size and 0xFF)
+        dos.writeByte((codecBytes.size ushr 8) and 0xFF)
         dos.write(codecBytes)
         if (extradata == null) {
             dos.writeInt(Integer.reverseBytes(-1))

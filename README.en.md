@@ -147,26 +147,6 @@ is needed at all.
 - **Testability.** Demuxing and decoding are pure data flows that can be verified without a player;
   libvlc's behaviour can only be checked on a real device.
 
-## Current progress
-
-The migration proceeds in stages and is **not finished**; libvlc is still the default and the only
-engine in use:
-
-| Component | Status | Notes |
-|---|---|---|
-| Session contract `PlaybackSession` | ✅ Done | The 37 call sites previously hard-wired in `MediaPlayer` are now an interface; `LibVlcSessionManager` is the first implementation (`backendName = "libvlc"`) |
-| Demuxer `FfmpegDemuxer` | ✅ Done | `avformat_open_input` + `av_read_frame`, drops non-video packets automatically |
-| Decoder `AndroidMediaCodecHwSolver` | ✅ Done | FFmpeg `h264_mediacodec` / `hevc_mediacodec`, emits packed BGRA; pixel format now follows `hardware` so it can drop to software |
-| HW backend choice `FfmpegHwBackendPolicy` | ✅ Done | Candidate chain + step-down + `-Ddreamdisplaysx.hwDecode` override; pure JVM, 16 unit tests. Android chain is `<codec>_mediacodec → software`, the desktop chain orders `cuvid/qsv/vaapi/videotoolbox → software` |
-| `FfmpegSession` implementation | ✅ Done | Wires demux, decode and PCM audio output into a demux → decode → publish session, shared by desktop and Android |
-| Desktop FFmpeg decode | ✅ Done | Desktop uses the standalone hardware decoders (NVDEC / QSV / VA-API / VideoToolbox) and steps down to software |
-| Moving audio off libvlc | 🟡 Desktop done | Desktop emits PCM through a Java Sound `SourceDataLine`; Android's `AudioTrack` route is not wired yet, so libvlc still carries it there |
-| Removing the libvlc dependency | 🚧 Not started | The marker for a finished migration |
-
-**Turning on `enable-ffmpeg-pipeline` (default `false`) hands video decoding to FFmpeg**; on desktop it
-also takes over audio and the playback clock (`isSplit = false`, a single `FfmpegSession` covers both),
-while Android still keeps audio on libvlc for now.
-
 ## What already landed
 
 ### Session contract

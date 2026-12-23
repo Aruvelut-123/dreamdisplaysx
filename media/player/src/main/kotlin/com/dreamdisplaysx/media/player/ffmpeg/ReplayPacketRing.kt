@@ -157,14 +157,16 @@ internal class ReplayPacketRing(
         dos.writeByte(0)
         val first = entries[from]
         val last = entries[entries.size - 1]
-        dos.writeLong(first.ptsMicros)
-        dos.writeLong(last.ptsMicros)
-        dos.writeInt(count)
+        // 文档（与 parse()）的格式是 **小端**：DataOutputStream 的 writeLong/writeInt 是大端，
+        // 必须 reverseBytes 才是小端，否则 serialize/parse 配对不上（parse 返回 null，回放全废）。
+        dos.writeLong(java.lang.Long.reverseBytes(first.ptsMicros))
+        dos.writeLong(java.lang.Long.reverseBytes(last.ptsMicros))
+        dos.writeInt(Integer.reverseBytes(count))
         for (i in from until entries.size) {
             val e = entries[i]
-            dos.writeLong(e.ptsMicros)
+            dos.writeLong(java.lang.Long.reverseBytes(e.ptsMicros))
             dos.writeByte(if (e.keyframe) 1 else 0)
-            dos.writeInt(e.data.size)
+            dos.writeInt(Integer.reverseBytes(e.data.size))
             dos.write(e.data)
         }
         dos.flush()

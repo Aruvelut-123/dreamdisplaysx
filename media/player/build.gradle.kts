@@ -21,4 +21,7 @@ dependencies {
     compileOnly(libs.jna)
     compileOnly(libs.slf4jApi)
     testImplementation(libs.slf4jApi)
+    // 纯 JVM 测试会加载 LibVlcSessionManager 的伴生对象（fitWindow / capToTexture 的常驻常量
+    // 里引用了 com.sun.jna.Pointer），因此测试运行时也需要 JNA——与上面的 compileOnly 不冲突。
+    testImplementation(libs.jna)
 }

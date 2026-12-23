@@ -133,24 +133,6 @@ Android 渲染后端。libvlc 是一个「解封装 + 解码 + 渲染 + 音频�
   平台特有陷阱。FFmpeg 的 JavaCPP 绑定是单一 artifact，按平台自动解压。
 - **可测试性**：解封装与解码是纯数据流，可以脱离播放器单独验证；libvlc 的行为只能整机实测。
 
-## 当前进度
-
-迁移分阶段推进，**尚未完成**，libvlc 仍是默认且唯一在用的引擎：
-
-| 组件 | 状态 | 说明 |
-|---|---|---|
-| 会话契约 `PlaybackSession` | ✅ 已完成 | 把原先硬编码在 `MediaPlayer` 里的 37 个调用点抽成接口，`LibVlcSessionManager` 是第一个实现（`backendName = "libvlc"`） |
-| 解封装 `FfmpegDemuxer` | ✅ 已完成 | `avformat_open_input` + `av_read_frame`，自动丢弃音视频以外的包 |
-| 解码 `AndroidMediaCodecHwSolver` | ✅ 已完成 | FFmpeg `h264_mediacodec` / `hevc_mediacodec`，输出打包 BGRA；可按 `hardware` 分派像素格式并降级到软解 |
-| 硬解后端选择 `FfmpegHwBackendPolicy` | ✅ 已完成 | 候选链 + 逐级降级 + `-Ddreamdisplaysx.hwDecode` 覆盖；纯 JVM，16 个单测覆盖。Android 链 `<codec>_mediacodec → 软解`，桌面链按 `cuvid/qsv/vaapi/videotoolbox → 软解` 排列 |
-| `FfmpegSession` 实现 | ✅ 已完成 | 把解封装、解码、PCM 音频输出串成「解封装 → 解码 → 发布帧」的会话，桌面与 Android 共用 |
-| 桌面端 FFmpeg 解码 | ✅ 已完成 | 桌面走独立硬解解码器（NVDEC / QSV / VA-API / VideoToolbox），再降级到软件解码 |
-| 音频迁出 libvlc | 🟡 桌面已完成 | 桌面用 Java Sound `SourceDataLine` 输出 PCM；Android 的 `AudioTrack` 通路尚未接线，仍由 libvlc 承担 |
-| 移除 libvlc 依赖 | 🚧 未开始 | 迁移完成的标志 |
-
-**`enable-ffmpeg-pipeline` 开关（默认 `false`）打开后，FFmpeg 接管视频解码**；桌面端还会接管音频
-与播放时钟（`isSplit = false`，单个 `FfmpegSession` 全包），Android 端音频暂时仍归 libvlc。
-
 ## 已落地的部分
 
 ### 会话契约

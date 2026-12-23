@@ -52,10 +52,12 @@ class VolumeControllerTest {
     fun `user volume multiplies the distance attenuation`() {
         val recorder = Recorder()
         val controller = controller(0.5, recorder)
-        controller.updateAttenuation(0.0, 96.0)
-        assertEquals(0.5, recorder.last, 1e-9)
+        // 初始 lastAttenuation 就是 1.0（无衰减），所以第一次 updateAttenuation(0, 96) 不会
+        // 触发 apply（“只在衰减发生实质变化时才重新应用”）。先走到有衰减的位置再回来。
         controller.updateAttenuation(96.0, 96.0)
         assertEquals(0.25, recorder.last, 1e-9)
+        controller.updateAttenuation(0.0, 96.0)
+        assertEquals(0.5, recorder.last, 1e-9)
     }
 
     @Test
