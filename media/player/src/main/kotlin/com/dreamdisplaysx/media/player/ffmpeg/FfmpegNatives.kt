@@ -86,6 +86,9 @@ internal object FfmpegNatives {
             }
             logger.info("Registered {} FFmpeg libraries from {}", count, dir)
             installed = true
+            // 运行时就绪后再接管 FFmpeg 的日志回调——av_log 要用到 libavutil 的符号，
+            // 没注册成功之前调用会直接崩。
+            FfmpegLog.install()
             true
         }
     }

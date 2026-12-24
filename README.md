@@ -177,6 +177,11 @@ cd dreamdisplaysx
 
 项目使用 [Stonecutter](https://github.com/kikugie/stonecutter) 构建多版本，版本属性在 `versions.json`，当前版本在 `versions/active.txt`。FFmpeg 与 SQLite 原生文件由 CI 构建，首次启动时下载到 `./dreamdisplaysx/natives/<os>/<arch>/`，不打包进 jar。
 
+# 日志
+
+- FFmpeg 原生日志（avformat / avcodec / swscale / swresample）在 `<gameDir>/logs/ffmpeg.log`，与 `latest.log` 同级；默认记录 warning 及以上，`-Ddreamdisplaysx.verboseFfmpeg=true` 打开 info 级别
+- 上一轮的 `ffmpeg.log` 会在启动时压缩成带时间戳的 `.gz`，最多保留 10 份
+
 # 免责声明
 
 Dream DisplaysX 与原 Dream Displays 项目及 Mojang Studios 没有隶属关系。

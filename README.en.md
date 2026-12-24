@@ -193,6 +193,11 @@ Multi-version builds use [Stonecutter](https://github.com/kikugie/stonecutter); 
 `versions.json` and the active one in `versions/active.txt`. FFmpeg and SQLite natives are produced by CI and
 downloaded on first boot into `./dreamdisplaysx/natives/<os>/<arch>/`, never bundled into the jar.
 
+# Logs
+
+- FFmpeg's native log (avformat / avcodec / swscale / swresample) goes to `<gameDir>/logs/ffmpeg.log`, beside `latest.log`; default level is warning and `-Ddreamdisplaysx.verboseFfmpeg=true` raises it to info
+- The previous `ffmpeg.log` is rotated into a timestamped `.gz` on startup, keeping the newest ten
+
 # Disclaimer
 
 Dream DisplaysX is not affiliated with the original Dream Displays project or Mojang Studios.

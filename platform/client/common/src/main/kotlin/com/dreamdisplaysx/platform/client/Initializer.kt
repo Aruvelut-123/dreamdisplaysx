@@ -45,9 +45,9 @@ object Initializer {
 
     /** Called once during mod startup; initializes config, disk cache, and the focuser thread. */
     fun onModInit(dreamDisplaysMod: Mod) {
-        // Android (PojavLauncher / FCL / Zalith): supported. The pipeline is pure libvlc via
-        // JNA (dlopen, no subprocess), the natives cache moves to exec-friendly app-internal
-        // storage (see AndroidPaths), audio runs through libvlc's OpenSL ES output, and the
+        // Android (PojavLauncher / FCL / Zalith): supported. Playback is FFmpeg via
+        // JavaCPP (dlopen, no subprocess), the natives cache moves to exec-friendly app-internal
+        // storage (see AndroidPaths), audio runs through Android's AudioTrack, and the
         // AWT headless override below is skipped since the JVM there ships no java.desktop.
         // On macOS, VideoPopoutWindow uses GLFW (not AWT), so no AWT setup is needed.
         // On Windows / Linux, AWT is used: override java.awt.headless so a JFrame can open.
@@ -64,14 +64,14 @@ object Initializer {
 
         // Route this fork's logging through one entry point and mirror the diagnostic channels into
         // `<gameDir>/logs`, beside `latest.log`, rotated the way vanilla rotates its own logs. Must
-        // run before the first subsystem logs anything and before LibVlc resolves its log path.
+        // run before the first subsystem logs anything. The FFmpeg native log (`ffmpeg.log`) is
+        // written by `FfmpegLog` once the runtime is installed, using this same directory.
         val logsDirectory = GameDirectory.logs() ?: AndroidPaths.logsDirectory()
         DreamLog.configure(logsDirectory)
-        DreamLog.mirrorToFile("LibVlc")
 
         ClientPacketManager.bind(dreamDisplaysMod)
 
-        // Fetch the native LibVLC runtime into ./dreamdisplaysx/natives/ before
+        // Fetch the native FFmpeg runtime into ./dreamdisplaysx/natives/ before
         // anything tries to use it. No-ops when already cached.
         NativesDownloader.ensure()
 
