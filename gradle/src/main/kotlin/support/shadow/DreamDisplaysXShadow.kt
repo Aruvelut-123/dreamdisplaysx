@@ -46,7 +46,7 @@ val dreamDisplaysShadedDependencies = listOf(
     "com.google.zxing:core",
 )
 
-/** Packages relocated under `com.dreamdisplayx.libs` in every fat loader jar. */
+/** Packages relocated under `com.dreamdisplaysx.libs` in every fat loader jar. */
 val dreamDisplaysShadedPackages = listOf(
     "org.apache.commons.compress",
     "org.tukaani.xz",
@@ -54,7 +54,7 @@ val dreamDisplaysShadedPackages = listOf(
     "kotlinx",
     // `kotlinx-coroutines-core-jvm` ships `_COROUTINE/` as a *top-level* package, not under
     // `kotlinx/`, so relocating "kotlinx" alone leaves it untouched and it then collides with the
-    // same package in KotlinForForge ("Modules dreamdisplayx and thedarkcolour.kotlinforforge
+    // same package in KotlinForForge ("Modules dreamdisplaysx and thedarkcolour.kotlinforforge
     // export package _COROUTINE to module ..."), which the JPMS module layer refuses at launch.
     // Shadow matches a relocate by exact package path, so this needs its own entry.
     "_COROUTINE",
@@ -100,12 +100,12 @@ fun ShadowJar.includeDreamDisplaysXSharedContents() {
 }
 
 /**
- * Relocates the shared third-party packages under `com.dreamdisplayx.libs` in a fat loader jar.
+ * Relocates the shared third-party packages under `com.dreamdisplaysx.libs` in a fat loader jar.
  * sqlite-jdbc is NOT relocated: on NeoForge it ships as a jar-in-jar instead (upstream #201), and
  * on Fabric/Paper the fat jar bundles it un-relocated so SQLiteJDBCLoader's hard-coded resource
  * lookups keep working.
  */
-fun ShadowJar.relocateDreamDisplaysXSharedPackages(prefix: String = "com.dreamdisplayx.libs") {
+fun ShadowJar.relocateDreamDisplaysXSharedPackages(prefix: String = "com.dreamdisplaysx.libs") {
     dreamDisplaysShadedPackages.forEach { relocate(it, "$prefix.$it") }
 }
 

@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.dreamdisplaysx.platform.client.mixins",
+  "compatibilityLevel": "JAVA_${javaVersion}",
+  "client": [
+    "Crosshair",
+    "DebugScreenDebugInfo",
+    "DisplayLatePass",
+    "HudSuppress",
+    "ScreenOverlay",
+    "SoundOptionsScreenMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

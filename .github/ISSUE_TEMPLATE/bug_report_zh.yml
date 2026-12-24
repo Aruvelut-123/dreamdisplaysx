@@ -113,7 +113,7 @@ body:
     id: logs
     attributes:
       label: 相关 Minecraft 日志
-      description: 请将日志上传到 pastebin 或 mclo.gs 之类的粘贴站，然后在这里附上链接。如果是与 libvlc 相关的问题，请同时附上 libvlc 日志链接。
+      description: 请将日志上传到 pastebin 或 mclo.gs 之类的粘贴站，然后在这里附上链接。如果是播放相关的问题，请同时附上对应的播放器日志链接。
   - type: upload
     id: screenshots
     attributes:

@@ -113,7 +113,7 @@ body:
     id: logs
     attributes:
       label: Relevant Minecraft log output
-      description: Please upload your logs to a paste site like pastebin or mclo.gs and provide the link here. If it is a libvlc-related issue, please also attach a libvlc log link.
+      description: Please upload your logs to a paste site like pastebin or mclo.gs and provide the link here. Please also attach the relevant player log link if the issue is playback-related.
   - type: upload
     id: screenshots
     attributes:

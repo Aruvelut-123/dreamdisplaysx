@@ -10,19 +10,19 @@ import com.dreamdisplays.api.media.model.VideoQuality as CompatVideoQuality
 import com.dreamdisplays.api.playback.model.PlaybackMode as CompatPlaybackMode
 import com.dreamdisplays.api.playback.model.WatchPartySessionState as CompatWatchPartyState
 import com.dreamdisplays.api.watchparty.WatchPartySession as CompatWatchPartySession
-import com.dreamdisplayx.api.display.model.property.DisplayBounds as XDisplayBounds
-import com.dreamdisplayx.api.display.model.property.DisplayFacing as XDisplayFacing
-import com.dreamdisplayx.api.display.model.property.DisplayId as XDisplayId
-import com.dreamdisplayx.api.display.model.property.DisplayState as XDisplayState
-import com.dreamdisplayx.api.display.model.settings.DisplaySettings as XDisplaySettings
-import com.dreamdisplayx.api.media.model.DreamMediaException as XMediaException
-import com.dreamdisplayx.api.media.model.VideoQuality as XVideoQuality
-import com.dreamdisplayx.api.playback.model.PlaybackMode as XPlaybackMode
-import com.dreamdisplayx.api.playback.model.WatchPartySessionState as XWatchPartyState
-import com.dreamdisplayx.api.watchparty.model.WatchPartySession as XWatchPartySession
+import com.dreamdisplaysx.api.display.model.property.DisplayBounds as XDisplayBounds
+import com.dreamdisplaysx.api.display.model.property.DisplayFacing as XDisplayFacing
+import com.dreamdisplaysx.api.display.model.property.DisplayId as XDisplayId
+import com.dreamdisplaysx.api.display.model.property.DisplayState as XDisplayState
+import com.dreamdisplaysx.api.display.model.settings.DisplaySettings as XDisplaySettings
+import com.dreamdisplaysx.api.media.model.DreamMediaException as XMediaException
+import com.dreamdisplaysx.api.media.model.VideoQuality as XVideoQuality
+import com.dreamdisplaysx.api.playback.model.PlaybackMode as XPlaybackMode
+import com.dreamdisplaysx.api.playback.model.WatchPartySessionState as XWatchPartyState
+import com.dreamdisplaysx.api.watchparty.model.WatchPartySession as XWatchPartySession
 
 /**
- * Conversions between the fork's own API types (`com.dreamdisplayx.api.*`) and the upstream-compatible
+ * Conversions between the fork's own API types (`com.dreamdisplaysx.api.*`) and the upstream-compatible
  * surface (`com.dreamdisplays.api.*`).
  *
  * The two surfaces describe the same values, so every conversion here is lossless and total. Keeping

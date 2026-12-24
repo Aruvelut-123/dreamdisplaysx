@@ -6,9 +6,9 @@ import org.gradle.kotlin.dsl.support.serviceOf
 
 plugins {
     id("net.neoforged.moddev.legacyforge")
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.native-resources")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.native-resources")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.platformweaver)
 }
 
@@ -39,8 +39,8 @@ evaluationDependsOn(":platform:client:fabric")
 sourceSets.main {
     kotlin.srcDir(project(":platform:server").layout.buildDirectory.dir("generated/chisel/main/kotlin"))
     resources.srcDir(project(":platform:resources").file("src/main/resources"))
-    resources.exclude("assets/dreamdisplayx/lang/client/**")
-    resources.exclude("dreamdisplayx.mixins.json", "dreamdisplayx.server.mixins.json")
+    resources.exclude("assets/dreamdisplaysx/lang/client/**")
+    resources.exclude("dreamdisplaysx.mixins.json", "dreamdisplaysx.server.mixins.json")
 }
 
 platformweaver {
@@ -93,7 +93,7 @@ configurations.all {
 
 // Compile-time-only APIs published for Java 21 (source-retention annotations, WorldGuard, whose runtime copy is
 // whatever the server ships). Resolved apart from compileClasspath so its Java 17 request stays strict for the rest.
-// Declared once by dreamdisplayx.kotlin-conventions; reused here.
+// Declared once by dreamdisplaysx.kotlin-conventions; reused here.
 val javaNewerCompileApis: Configuration = configurations.getByName("javaNewerCompileApis")
 
 dependencies {
@@ -157,7 +157,7 @@ dependencies {
     shadow(libs.exposedMigrationJdbc)
     shadow(libs.hikari)
     // sqlite-jdbc has to be a shadow dependency, exactly like on Fabric: Forge 1.18.2-1.20.1 has no
-    // jarJar, so a nested `META-INF/dreamdisplayx/sqlite-jdbc.jar` is never loaded by anything. Without
+    // jarJar, so a nested `META-INF/dreamdisplaysx/sqlite-jdbc.jar` is never loaded by anything. Without
     // the flattened classes and its `META-INF/services/java.sql.Driver` entry, Hikari's DriverManager
     // lookup fails with `java.sql.SQLException: No suitable driver`. `excludeDreamDisplaysXSqliteNativeExtras()`
     // trims the native binaries for platforms this mod never runs on.
@@ -197,7 +197,7 @@ val unpackLwjglArm64 = tasks.register<Sync>("unpackLwjglArm64Natives") {
 legacyForge {
     version = scVersion("forge.version")
     mods {
-        register("dreamdisplayx") {
+        register("dreamdisplaysx") {
             sourceSet(sourceSets.main.get())
             sourceSet(mainSourceSetOf(":platform:client:common"))
             sourceSet(mainSourceSetOf(":core"))
@@ -214,7 +214,7 @@ legacyForge {
         register("forgeClient") {
             client()
             if (needsLwjglArm64) jvmArgument("-Dorg.lwjgl.librarypath=${lwjglArm64Dir.get().asFile.absolutePath}")
-            providers.gradleProperty("dreamdisplayx.quickPlay").orNull?.let {
+            providers.gradleProperty("dreamdisplaysx.quickPlay").orNull?.let {
                 programArguments.addAll("--quickPlayMultiplayer", it)
             }
             environment("DD_NATIVE_LOG", System.getenv("DD_NATIVE_LOG") ?: "debug")
@@ -226,14 +226,14 @@ legacyForge {
     }
 }
 
-providers.gradleProperty("dreamdisplayx.runJava").orNull?.toInt()?.let { runJava ->
+providers.gradleProperty("dreamdisplaysx.runJava").orNull?.toInt()?.let { runJava ->
     val launcher = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(runJava)) }
     tasks.withType<JavaExec>().matching { it.name.startsWith("run") }.configureEach { javaLauncher.set(launcher) }
 }
 
 tasks.processResources {
-    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplayx/lang/client")) {
-        into("assets/dreamdisplayx/lang")
+    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplaysx/lang/client")) {
+        into("assets/dreamdisplaysx/lang")
     }
     val projectVersion = project.version.toString()
     val forgeLoaderRange = scVersion("forge.loader.range")
@@ -250,7 +250,7 @@ tasks.processResources {
             )
         )
     }
-    filesMatching("assets/dreamdisplayx/version.txt") {
+    filesMatching("assets/dreamdisplaysx/version.txt") {
         expand(mapOf("version" to projectVersion))
     }
 }
@@ -262,20 +262,20 @@ java {
 
 tasks.shadowJar {
     configurations = listOf(project.configurations.getByName("shadow"))
-    archiveBaseName.set("dreamdisplayx-forge")
+    archiveBaseName.set("dreamdisplaysx-forge")
     archiveClassifier.set("dev-shadow")
     destinationDirectory.set(layout.buildDirectory.dir("devlibs"))
     includeDreamDisplaysXSharedContents()
     relocateDreamDisplaysXSharedPackages()
     if (scVersions.getOrNull("joml.version") != null) {
         dependencies { include(dependency("org.joml:joml")) }
-        relocate("org.joml", "com.dreamdisplayx.libs.org.joml")
+        relocate("org.joml", "com.dreamdisplaysx.libs.org.joml")
     }
     excludeDreamDisplaysXSqliteNativeExtras()
 }
 
 val reobfShadowJar = obfuscation.reobfuscate(tasks.shadowJar, sourceSets.main.get()) {
-    archiveBaseName.set("dreamdisplayx-forge")
+    archiveBaseName.set("dreamdisplaysx-forge")
     archiveClassifier.set("")
     destinationDirectory.set(rootProject.layout.buildDirectory.dir("libs"))
 }

@@ -126,7 +126,7 @@ jobs:
         run: |
           TAG="v${{ needs.build.outputs.version }}"
           gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
-          gh release create "$TAG" --repo "${{ github.repository }}" --title "${{ needs.build.outputs.pretty_version }}" --prerelease --notes-file changelog.md build/libs/dreamdisplayx-*.jar
+          gh release create "$TAG" --repo "${{ github.repository }}" --title "${{ needs.build.outputs.pretty_version }}" --prerelease --notes-file changelog.md build/libs/dreamdisplaysx-*.jar
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -134,8 +134,8 @@ jobs:
         if: needs.build.outputs.is_preview == 'true'
         run: |
           TAG="v${{ needs.build.outputs.version }}"
-          gh release create "$TAG" --repo "${{ github.repository }}" --title "${{ needs.build.outputs.pretty_version }}" --prerelease --notes-file changelog.md build/libs/dreamdisplayx-*.jar \
-          || gh release upload "$TAG" build/libs/dreamdisplayx-*.jar --repo "${{ github.repository }}" --clobber
+          gh release create "$TAG" --repo "${{ github.repository }}" --title "${{ needs.build.outputs.pretty_version }}" --prerelease --notes-file changelog.md build/libs/dreamdisplaysx-*.jar \
+          || gh release upload "$TAG" build/libs/dreamdisplaysx-*.jar --repo "${{ github.repository }}" --clobber
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -246,7 +246,7 @@ jobs:
           github-tag: v${{ needs.build.outputs.version }}
           github-generate-changelog: false
           github-draft: false
-          files: build/libs/dreamdisplayx-*.jar
+          files: build/libs/dreamdisplaysx-*.jar
           changelog-file: changelog.md
 
   prepare-loader-matrix:
@@ -382,7 +382,7 @@ jobs:
           name: 'Dream Displays ${{ needs.build.outputs.pretty_version }} — Forge ${{ matrix.task.mc }}'
           version: ${{ needs.build.outputs.version }}
           version-type: ${{ needs.build.outputs.is_preview == 'true' && 'alpha' || 'release' }}
-          files: build/libs/dreamdisplayx-forge-${{ matrix.task.mc }}-${{ needs.build.outputs.version }}.jar
+          files: build/libs/dreamdisplaysx-forge-${{ matrix.task.mc }}-${{ needs.build.outputs.version }}.jar
           changelog-file: changelog.md
           curseforge-id: ${{ secrets.CURSEFORGE_PROJECT_ID }}
           curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}

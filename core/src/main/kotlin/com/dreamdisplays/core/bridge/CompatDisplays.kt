@@ -2,10 +2,10 @@ package com.dreamdisplays.core.bridge
 
 import com.dreamdisplays.api.Display
 import com.dreamdisplays.api.Displays
-import com.dreamdisplayx.api.display.event.DisplayEvent as XDisplayEvent
-import com.dreamdisplayx.api.display.model.Display as XDisplay
-import com.dreamdisplayx.api.display.service.DisplayService
-import com.dreamdisplayx.api.playback.service.PlaybackService
+import com.dreamdisplaysx.api.display.event.DisplayEvent as XDisplayEvent
+import com.dreamdisplaysx.api.display.model.Display as XDisplay
+import com.dreamdisplaysx.api.display.service.DisplayService
+import com.dreamdisplaysx.api.playback.service.PlaybackService
 import java.util.function.Consumer
 import java.util.function.Predicate
 

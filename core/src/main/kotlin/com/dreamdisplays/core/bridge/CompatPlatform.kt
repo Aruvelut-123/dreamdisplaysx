@@ -7,13 +7,13 @@ import com.dreamdisplays.api.platform.capability.TaskHandle
 import com.dreamdisplays.api.platform.identity.Platform
 import com.dreamdisplays.api.platform.identity.PlatformId
 import com.dreamdisplays.api.platform.identity.PlatformSide
-import com.dreamdisplayx.api.platform.capability.PlatformLogger as XPlatformLogger
-import com.dreamdisplayx.api.platform.capability.PlatformPaths as XPlatformPaths
-import com.dreamdisplayx.api.platform.capability.PlatformScheduler as XPlatformScheduler
-import com.dreamdisplayx.api.platform.capability.TaskHandle as XTaskHandle
-import com.dreamdisplayx.api.platform.identity.Platform as XPlatform
-import com.dreamdisplayx.api.platform.identity.PlatformId as XPlatformId
-import com.dreamdisplayx.api.platform.identity.PlatformSide as XPlatformSide
+import com.dreamdisplaysx.api.platform.capability.PlatformLogger as XPlatformLogger
+import com.dreamdisplaysx.api.platform.capability.PlatformPaths as XPlatformPaths
+import com.dreamdisplaysx.api.platform.capability.PlatformScheduler as XPlatformScheduler
+import com.dreamdisplaysx.api.platform.capability.TaskHandle as XTaskHandle
+import com.dreamdisplaysx.api.platform.identity.Platform as XPlatform
+import com.dreamdisplaysx.api.platform.identity.PlatformId as XPlatformId
+import com.dreamdisplaysx.api.platform.identity.PlatformSide as XPlatformSide
 
 /**
  * Presents the fork's [XPlatform] as the upstream [Platform] an addon expects.

@@ -2,7 +2,7 @@
 [![License](https://img.shields.io/github/license/Aruvelut-123/dreamdisplaysx)](https://github.com/Aruvelut-123/dreamdisplaysx/blob/main/LICENSE)
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplayx/icon.png" alt="Dream DisplaysX" width="180">
+  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplaysx/icon.png" alt="Dream DisplaysX" width="180">
 </div>
 
 # Bring real video playback to Minecraft
@@ -71,11 +71,11 @@ version-independent as well.
 Grab the `.jar` for your loader and Minecraft version from the
 [latest release](https://github.com/Aruvelut-123/dreamdisplaysx/releases/latest):
 
-- `dreamdisplayx-fabric-<mc>-<version>.jar` — Fabric / Quilt client or server mod
-- `dreamdisplayx-forge-<mc>-<version>.jar` — Forge client or server mod (1.18.2 – 1.20.1)
-- `dreamdisplayx-neoforge-<mc>-<version>.jar` — NeoForge client or server mod (1.21.1+)
-- `dreamdisplayx-paper-<version>.jar` — Paper plugin
-- `dreamdisplayx-velocity-<version>.jar` / `dreamdisplayx-bungeecord-<version>.jar` — proxy plugins
+- `dreamdisplaysx-fabric-<mc>-<version>.jar` — Fabric / Quilt client or server mod
+- `dreamdisplaysx-forge-<mc>-<version>.jar` — Forge client or server mod (1.18.2 – 1.20.1)
+- `dreamdisplaysx-neoforge-<mc>-<version>.jar` — NeoForge client or server mod (1.21.1+)
+- `dreamdisplaysx-paper-<version>.jar` — Paper plugin
+- `dreamdisplaysx-velocity-<version>.jar` / `dreamdisplaysx-bungeecord-<version>.jar` — proxy plugins
 
 On the **client**, drop the jar into your mods folder. On the **server**, install the matching mod or plugin.
 
@@ -95,7 +95,7 @@ On the **client**, drop the jar into your mods folder. On the **server**, instal
 - **Bilibili account login** — QR login (`/dlogin`), AES-256-GCM `SESSDATA` storage, global cross-server sync,
   VIP badge, search, Simplified Chinese, and danmaku
 - **RTMP / RTMPS / SRT ingest** — feed an OBS-style stream into a display
-- **libvlc playback engine** — JNA binding with decoupled video and audio clocks
+- **FFmpeg playback engine** — native demux, decode, audio and master clock
 - **Every platform** — Fabric, Forge, NeoForge, Paper, Velocity and BungeeCord builds
 
 # Moving structures (Valkyrien Skies / Sable)
@@ -121,10 +121,65 @@ Things worth knowing:
 
 # Android (PojavLauncher / FCL / Zalith)
 
-- Runs on **ARM64** and **x86_64** launchers; audio uses libvlc's OpenSL ES output
-- Decode defaults to software `avcodec`; opt into a launcher MediaCodec bridge with `-Ddreamdisplayx.hwDecode=<module>`
+- Runs on **ARM64** and **x86_64** launchers; audio goes through `AudioTrack`
+- Decode runs on FFmpeg; use `-Ddreamdisplaysx.hwDecode=<module>` to pick a decode backend
 - MobileGlues bounds the decoder thread pool and bypasses the PBO upload path that can produce black frames
 - Subtitle and danmaku textures load an Android system CJK font when Cacio/AWT is available and degrade safely otherwise
+
+# Playback engine: FFmpeg
+
+The playback engine is now fully FFmpeg: demuxing, decoding, frame publishing, audio output and the
+master clock are all handled by `FfmpegSession`, with no in-process libvlc instance left.
+
+## Why libvlc was dropped
+
+- **Control.** libvlc hides demux, decode, render and the audio clock inside its own
+  `libvlc_media_player`, exposing only a handful of options. When something like A/V drift, volume
+  decay or "a DASH fragment is treated as end-of-stream" goes wrong, the only way to understand it is
+  to reverse-engineer its internal state from logs.
+- **Size and dependencies.** libvlc needs a full native runtime (including a plugin directory) for
+  every platform, and on Android it drags in platform-specific traps — `libc++` SONAME collisions,
+  `JNI_OnLoad` crashes, the `AudioTrack` instance cap. FFmpeg's JavaCPP binding is a single artifact
+  that extracts the right native library per platform.
+- **Testability.** Demuxing and decoding are pure data flows that can be verified without a player;
+  libvlc's behaviour can only be checked on a real device.
+
+## Implementation notes
+
+### Session contract
+
+`PlaybackSession` defines the whole lifecycle the player needs: start, seek, quality handoff,
+park/resume, frame delivery, audio control and teardown. `MediaPlayer` holds the interface rather than
+a concrete class, so call sites never type-check the backend.
+
+### Demuxing
+
+`FfmpegDemuxer` reads compressed packets through `avformat_open_input` → `avformat_find_stream_info`
+→ `av_read_frame`, skipping and releasing audio/subtitle packets. `Referer` and `User-Agent` are
+passed with `av_dict_set`, which is what makes CDN hotlink protection (Bilibili and friends) work.
+The stream's `extradata` (H.264 SPS/PPS, H.265 VPS/SPS/PPS) is exposed because MediaCodec needs the
+parameter sets at configure time.
+
+### Decoding
+
+`AndroidMediaCodecHwSolver` drives FFmpeg's mediacodec **NDK** backend with `ndk_codec=1` and
+**references no `android.*` class**, so it loads on isolated game JVMs such as Pojav / Zalith, which
+ship a desktop OpenJDK without `android.jar`.
+
+Two implementation details that matter:
+
+- **A hardware frame is not pixels.** mediacodec decoders emit `AV_PIX_FMT_MEDIACODEC`, whose
+  `data(0)` is an opaque GPU surface handle; reading it as a plane faults or produces garbage. It has
+  to go through `av_hwframe_transfer_data` first.
+- **Output is packed BGRA.** `sws_scale` does the colour conversion and the planar-to-packed step in
+  one pass, feeding the existing `FramePixelFormat.BGRA32` upload path. The GPU-YUV planar path is
+  deliberately not used: it renders a black screen under Sodium and is permanently disabled.
+
+### Audio
+
+`FfmpegAudioDecoder` → `FfmpegAudioOutput` (`AudioTrack` on Android, `SourceDataLine` on desktop).
+A DASH source with a separate audio URL opens a second, audio-only `FfmpegDemuxer`. The audio output
+is also the master clock — it is a continuous stream and therefore steadier than a wall clock.
 
 # Building from source
 
@@ -135,8 +190,13 @@ cd dreamdisplaysx
 ```
 
 Multi-version builds use [Stonecutter](https://github.com/kikugie/stonecutter); version properties live in
-`versions.json` and the active one in `versions/active.txt`. libvlc and SQLite natives are produced by CI and
-downloaded on first boot into `./dreamdisplayx/natives/<os>/<arch>/`, never bundled into the jar.
+`versions.json` and the active one in `versions/active.txt`. FFmpeg and SQLite natives are produced by CI and
+downloaded on first boot into `./dreamdisplaysx/natives/<os>/<arch>/`, never bundled into the jar.
+
+# Logs
+
+- FFmpeg's native log (avformat / avcodec / swscale / swresample) goes to `<gameDir>/logs/ffmpeg.log`, beside `latest.log`; default level is warning and `-Ddreamdisplaysx.verboseFfmpeg=true` raises it to info
+- The previous `ffmpeg.log` is rotated into a timestamped `.gz` on startup, keeping the newest ten
 
 # Disclaimer
 
@@ -145,4 +205,3 @@ Dream DisplaysX is not affiliated with the original Dream Displays project or Mo
 # Credits
 
 - **[Dream Displays](https://github.com/arnodoelinger/dreamdisplays)** — the upstream project this fork is based on
-- **[VideoPlayer-Library](https://github.com/squi2rel/VideoPlayer-Library)** — reference for the libvlc native build and packaging

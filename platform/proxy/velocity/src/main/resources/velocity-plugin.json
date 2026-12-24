@@ -1,5 +1,5 @@
 {
-  "id": "dreamdisplayx-proxy",
+  "id": "dreamdisplaysx-proxy",
   "name": "Dream DisplaysX Proxy",
   "version": "${version}",
   "description": "Network coordinator for Dream DisplaysX.",
@@ -8,5 +8,5 @@
     "arnodoelinger"
   ],
   "dependencies": [],
-  "main": "com.dreamdisplayx.platform.proxy.velocity.DreamDisplaysXVelocity"
+  "main": "com.dreamdisplaysx.platform.proxy.velocity.DreamDisplaysXVelocity"
 }
