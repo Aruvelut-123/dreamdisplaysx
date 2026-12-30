@@ -51,6 +51,27 @@ class DisplayHotkeysTest {
     }
 
     @Test
+    fun `unbound sentinel resolves to the version's unknown key code`() {
+        // The catalog stores -1 as "Not bound", but 26.3's SDL scancodes make 0 the real UNKNOWN.
+        // Handing -1 to a 26.3 KeyMapping crashed KeyMapping.setAll() with IndexOutOfBoundsException,
+        // so the loader layer must resolve the sentinel to InputConstants.UNKNOWN.getValue() instead
+        // (0 on 26.3, -1 on the GLFW versions).
+        DisplayHotkeys.ALL.forEach { binding ->
+            assertEquals(0, DisplayHotkeys.resolvedDefaultKey(binding, 0), "sentinel must resolve to the version's UNKNOWN")
+            assertEquals(-1, DisplayHotkeys.resolvedDefaultKey(binding, -1), "GLFW versions keep -1")
+        }
+
+        // A real default key must pass through untouched so a future binding can ship one.
+        val real = KeyBinding(
+            id = "dreamdisplaysx.test",
+            defaultKey = 42,
+            category = DisplayHotkeys.LEGACY_CATEGORY_KEY,
+            description = "test",
+        )
+        assertEquals(42, DisplayHotkeys.resolvedDefaultKey(real, 0))
+    }
+
+    @Test
     fun `the in-menu keys are not exposed as world bindings`() {
         // Space / arrows / M / F / P / digits belong to DisplayMenu.keyPressed and are contextual.
         // If one ever appears here, a single press would both jump and pause (or both open the

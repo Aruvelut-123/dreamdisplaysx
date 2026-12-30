@@ -1484,6 +1484,19 @@ all three were verified against the actual jars, not from memory:
 - **`InputConstants.Type.KEYSYM` was renamed to `KEYBOARD` in 26.3**, and `SCANCODE` was removed. 26.1.2 and
   26.2 still expose `KEYSYM`/`SCANCODE`/`MOUSE`; 26.3 has only `KEYBOARD`/`MOUSE`. `HotkeyKeyMappings`
   routes this through one `keyboardType` property gated `//? if >=26.3`.
+- **26.3 is SDL, so \"Not bound\" is scancode `0`, not `-1`.** 26.3 keyboard values are SDL scancodes and
+  `InputConstants.UNKNOWN` is `Type.KEYBOARD.getOrCreate(0)`; the GLFW `-1` is no longer `UNKNOWN`.
+  `KeyMapping.shouldSetOnIngameFocus()` skips only the version's own `UNKNOWN`, and
+  `InputConstants.isKeyDown(int)` does `SDL_GetKeyboardState().get(key)` with no bounds check — so a `-1`
+  keyboard binding reaches `isKeyDown(-1)` and throws `IndexOutOfBoundsException` out of
+  `KeyMapping.setAll()`, which `MouseHandler.grabMouse()` calls on the first `setScreen(null)` after a
+  world loads (`LevelLoadingScreen.onClose`). `DisplayHotkeys.UNBOUND_KEY` keeps `-1` as the catalog's
+  sentinel and `DisplayHotkeys.resolvedDefaultKey(binding, unboundCode)` maps it to the version's
+  `InputConstants.UNKNOWN.getValue()`, which `HotkeyKeyMappings.unboundKey` feeds to the constructor.
+  Vanilla's `Options` writes *every* mapping, so builds before the fix persisted
+  `key_key.dreamdisplaysx.*:key.keyboard.-1` in `options.txt`, and `InputConstants.getKey` parses that
+  straight back to `-1`; `HotkeyKeyMappings.repairPersistedUnbound()` (called once from
+  `ClientTickManager.tick` before any screen can close) rewrites those to `InputConstants.UNKNOWN`.
 - **Forge 1.18.2 has no `RegisterKeyMappingsEvent`.** The class first appears in the 1.19.x branch, and
   `net.minecraftforge.client.ClientRegistry` (with `registerKeyBinding(KeyMapping)`) was *removed* from the
   1.19.4/1.20.1 universal jars. So `ForgeHotkeyRegistration` has two branches: `>=1.19` listens on the mod

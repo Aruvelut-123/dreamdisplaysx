@@ -62,6 +62,9 @@ object ClientTickManager {
     /** Main per-tick update: level changes, hover, render-distance (un)loading, and the menu shortcut. */
     fun tick(minecraft: Minecraft) {
         tickCount++
+        // Heal `key.keyboard.-1` entries left in options.txt by pre-fix builds before anything can
+        // call KeyMapping.setAll() (MouseHandler.grabMouse() does, as soon as a screen closes).
+        runCatching { HotkeyKeyMappings.repairPersistedUnbound() }
         // Hotkeys rebound in Options -> Controls are polled first: `consumeClick()` reports a press
         // exactly once, and a display toggle must not be delayed behind display (un)loading work.
         pollHotkeys(minecraft)
