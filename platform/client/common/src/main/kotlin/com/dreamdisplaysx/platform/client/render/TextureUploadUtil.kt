@@ -209,21 +209,43 @@ object TextureUploadUtil {
     }
     //?}
 
+    private const val CONVERT_CHUNK_PIXELS = 4096
+    private val rgbConvertBuf = ThreadLocal.withInitial { ByteArray(CONVERT_CHUNK_PIXELS * 3) }
+    private val rgbaConvertBuf = ThreadLocal.withInitial { ByteArray(CONVERT_CHUNK_PIXELS * 4) }
+
     /** RGB24 -> RGBA32 conversion. */
     private fun rgbToRgba(src: ByteBuffer, dst: ByteBuffer, w: Int, h: Int) {
-        val size = w * h * 3
+        val pixels = w * h
+        val size = pixels * 3
         if (size <= 0 || src.remaining() < size) return
 
         val savedLimit = src.limit()
         val savedPos = src.position()
         src.limit(savedPos + size)
         dst.clear()
-        while (src.hasRemaining()) {
-            dst.put(src.get())
-            dst.put(src.get())
-            dst.put(src.get())
-            dst.put(0xFF.toByte())
+
+        val inBuf = rgbConvertBuf.get()
+        val outBuf = rgbaConvertBuf.get()
+        var remaining = pixels
+        while (remaining > 0) {
+            val count = minOf(remaining, CONVERT_CHUNK_PIXELS)
+            val inBytes = count * 3
+            val outBytes = count * 4
+            src.get(inBuf, 0, inBytes)
+            var si = 0
+            var di = 0
+            while (si < inBytes) {
+                outBuf[di] = inBuf[si]
+                outBuf[di + 1] = inBuf[si + 1]
+                outBuf[di + 2] = inBuf[si + 2]
+                outBuf[di + 3] = 0xFF.toByte()
+                si += 3
+                di += 4
+            }
+            dst.put(outBuf, 0, outBytes)
+            remaining -= count
         }
+
         dst.flip()
         src.limit(savedLimit)
         src.position(savedPos)
@@ -231,20 +253,32 @@ object TextureUploadUtil {
 
     /** BGRA32 -> RGBA32 conversion (libvlc RV32 data is BGRA; used on the non-direct-GL upload path). */
     private fun bgraToRgba(src: ByteBuffer, dst: ByteBuffer, w: Int, h: Int) {
-        val size = w * h * 4
+        val pixels = w * h
+        val size = pixels * 4
         if (size <= 0 || src.remaining() < size) return
 
         val savedLimit = src.limit()
         val savedPos = src.position()
         src.limit(savedPos + size)
         dst.clear()
-        while (src.hasRemaining()) {
-            val b = src.get().toInt() and 0xFF
-            val g = src.get().toInt() and 0xFF
-            val r = src.get().toInt() and 0xFF
-            val a = src.get().toInt() and 0xFF
-            dst.put(r.toByte()); dst.put(g.toByte()); dst.put(b.toByte()); dst.put(a.toByte())
+
+        val buf = rgbaConvertBuf.get()
+        var remaining = pixels
+        while (remaining > 0) {
+            val count = minOf(remaining, CONVERT_CHUNK_PIXELS)
+            val bytes = count * 4
+            src.get(buf, 0, bytes)
+            var i = 0
+            while (i < bytes) {
+                val b = buf[i]
+                buf[i] = buf[i + 2]
+                buf[i + 2] = b
+                i += 4
+            }
+            dst.put(buf, 0, bytes)
+            remaining -= count
         }
+
         dst.flip()
         src.limit(savedLimit)
         src.position(savedPos)
