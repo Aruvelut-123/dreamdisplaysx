@@ -184,6 +184,17 @@ internal class FfmpegSession(
         gapCount++
     }
 
+    private class ScaleScratch {
+        var srcRowBuf: ByteArray = ByteArray(0)
+        var dstRowBuf: ByteArray = ByteArray(0)
+        var colMap: IntArray = IntArray(0)
+        var colMapSrcW: Int = 0
+        var colMapDstW: Int = 0
+    }
+
+    private val liveScaleScratch = ScaleScratch()
+    private val incomingScaleScratch = ScaleScratch()
+
     // ── 状态 ────────────────────────────────────────────────────────────────
 
     private val released = AtomicBoolean(false)
@@ -917,12 +928,19 @@ internal class FfmpegSession(
         val thread = Thread({
             try {
                 val packets = content.packets
+                var buf: ByteBuffer? = null
                 for (p in packets) {
                     if (stopped.get() || released.get()) return@Thread
-                    val buf = ByteBuffer.allocateDirect(p.data.size)
-                    buf.put(p.data)
-                    buf.flip()
-                    when (sv.decode(buf, p.data.size, p.ptsMicros)) {
+                    val size = p.data.size
+                    var b = buf
+                    if (b == null || b.capacity() < size) {
+                        b = ByteBuffer.allocateDirect(size)
+                        buf = b
+                    }
+                    b.clear()
+                    b.put(p.data)
+                    b.flip()
+                    when (sv.decode(b, size, p.ptsMicros)) {
                         AndroidMediaCodecHwSolver.Result.FRAME_READY ->
                             deliverFrame(sv, sv.lastFramePtsMicros)
                         AndroidMediaCodecHwSolver.Result.ERROR -> {
@@ -1070,9 +1088,9 @@ internal class FfmpegSession(
         spare.clear()
         try {
             if (srcW == ew && srcH == eh) {
-                spare.put(src.duplicate().also { it.position(0).limit(srcW * srcH * 4) })
+                spare.put(src)
             } else {
-                if (!scaleInto(src, srcW, srcH, spare, ew, eh)) return
+                if (!scaleInto(src, srcW, srcH, spare, ew, eh, liveScaleScratch)) return
             }
             spare.flip()
         } catch (t: Throwable) {
@@ -1130,6 +1148,7 @@ internal class FfmpegSession(
     private fun scaleInto(
         src: ByteBuffer, srcW: Int, srcH: Int,
         dst: ByteBuffer, dstW: Int, dstH: Int,
+        scratch: ScaleScratch,
     ): Boolean {
         if (dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0) return false
         val srcRow = srcW * 4
@@ -1138,14 +1157,22 @@ internal class FfmpegSession(
         if (src.capacity() < srcRow * srcH) return false
 
         val srcView = src.duplicate().also { it.position(0).limit(srcRow * srcH) }
-        val srcRowBuf = ByteArray(srcRow)
-        val dstRowBuf = ByteArray(dstRow)
+        if (scratch.srcRowBuf.size < srcRow) scratch.srcRowBuf = ByteArray(srcRow)
+        if (scratch.dstRowBuf.size < dstRow) scratch.dstRowBuf = ByteArray(dstRow)
+        val srcRowBuf = scratch.srcRowBuf
+        val dstRowBuf = scratch.dstRowBuf
 
-        // 预先算好每个目标列对应的源列，避免在内层循环里做除法。
-        val colMap = IntArray(dstW)
-        for (x in 0 until dstW) {
-            colMap[x] = ((x.toLong() * srcW / dstW).toInt()).coerceIn(0, srcW - 1) * 4
+        // 预先算好每个目标列对应的源列，避免在内层循环里做除法，并在尺寸未变时复用。
+        if (scratch.colMapSrcW != srcW || scratch.colMapDstW != dstW || scratch.colMap.size < dstW) {
+            if (scratch.colMap.size < dstW) scratch.colMap = IntArray(dstW)
+            val map = scratch.colMap
+            for (x in 0 until dstW) {
+                map[x] = ((x.toLong() * srcW / dstW).toInt()).coerceIn(0, srcW - 1) * 4
+            }
+            scratch.colMapSrcW = srcW
+            scratch.colMapDstW = dstW
         }
+        val colMap = scratch.colMap
 
         for (y in 0 until dstH) {
             val sy = ((y.toLong() * srcH / dstH).toInt()).coerceIn(0, srcH - 1)
@@ -1474,9 +1501,9 @@ internal class FfmpegSession(
         spare.clear()
         try {
             if (srcW == ew && srcH == eh) {
-                spare.put(src.duplicate().also { it.position(0).limit(srcW * srcH * 4) })
+                spare.put(src)
             } else {
-                if (!scaleInto(src, srcW, srcH, spare, ew, eh)) return
+                if (!scaleInto(src, srcW, srcH, spare, ew, eh, incomingScaleScratch)) return
             }
             spare.flip()
         } catch (t: Throwable) {
