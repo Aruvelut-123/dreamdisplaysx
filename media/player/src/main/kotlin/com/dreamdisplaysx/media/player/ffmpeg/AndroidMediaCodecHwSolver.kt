@@ -43,6 +43,7 @@ import org.bytedeco.javacpp.BytePointer
 import org.bytedeco.javacpp.IntPointer
 import org.bytedeco.javacpp.PointerPointer
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -99,6 +100,15 @@ internal class AndroidMediaCodecHwSolver(
     private var packet: AVPacket? = null
     private var frame: AVFrame? = null
 
+    /** 复用的包拷贝缓冲，避免 decode() 每次分配 ByteArray。 */
+    private var scratchPacketBytes: ByteArray = ByteArray(0)
+
+    /** 复用的 sws_scale 平面指针与步长数组，避免每帧分配 native 对象。 */
+    private var srcDataPtrs: PointerPointer<BytePointer>? = null
+    private var srcStrides: IntPointer? = null
+    private var dstDataPtrs: PointerPointer<BytePointer>? = null
+    private var dstStrides: IntPointer? = null
+
     /**
      * 拷贝硬件帧（GPU surface）到系统内存时用的中转帧。
      *
@@ -143,6 +153,7 @@ internal class AndroidMediaCodecHwSolver(
     private var sws: SwsContext? = null
     private var swsW = 0
     private var swsH = 0
+    private var swsSrcFmt = -1
 
     /** 是否已成功打开。 */
     val isOpen: Boolean get() = opened.get()
@@ -239,7 +250,11 @@ internal class AndroidMediaCodecHwSolver(
                 close()
                 return false
             }
-            outBuffer = ByteBuffer.allocateDirect(width * height * 4)
+            srcDataPtrs = PointerPointer<BytePointer>(4)
+            srcStrides = IntPointer(4)
+            dstDataPtrs = PointerPointer<BytePointer>(4)
+            dstStrides = IntPointer(4)
+            outBuffer = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
             opened.set(true)
             logger.info(
                 "FFmpeg decoder opened: decoder={} {}x{} hardware={} outBuf={}B",
@@ -374,14 +389,16 @@ internal class AndroidMediaCodecHwSolver(
         return out
     }
 
-    /** 把调用方传入的 [data] 的前 [size] 字节取出为可交给 BytePointer.put 的数组。 */
+    /** 把调用方传入的 [data] 的前 [size] 字节取出为可交给 BytePointer.put 的复用数组。 */
     private fun copySource(data: ByteBuffer, size: Int): ByteArray {
-        val out = ByteArray(size)
+        if (scratchPacketBytes.size < size) {
+            scratchPacketBytes = ByteArray(size)
+        }
         val view = data.duplicate()
         view.position(0)
         view.limit(size.coerceAtMost(view.capacity()))
-        view.get(out, 0, view.remaining())
-        return out
+        view.get(scratchPacketBytes, 0, view.remaining())
+        return scratchPacketBytes
     }
 
     /**
@@ -425,45 +442,48 @@ internal class AndroidMediaCodecHwSolver(
         val needed = w * h * 4
         var out = outBuffer
         if (out == null || out.capacity() < needed) {
-            out = ByteBuffer.allocateDirect(needed)
+            out = ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
             outBuffer = out
         }
         out.clear()
         out.limit(needed)
 
-        // 分辨率变化时重建 sws 上下文（硬解器可能在首帧后报告真实尺寸）。
+        // 分辨率或源像素格式变化时重建 sws 上下文（硬解器可能在首帧后报告真实尺寸）。
+        val srcFmt = src.format()
         var scaler = sws
-        if (scaler == null || swsW != w || swsH != h) {
+        if (scaler == null || swsW != w || swsH != h || swsSrcFmt != srcFmt) {
             scaler?.let { swscale.sws_freeContext(it) }
             scaler = swscale.sws_getContext(
-                w, h, src.format(),
+                w, h, srcFmt,
                 w, h, avutil.AV_PIX_FMT_BGRA,
                 swscale.SWS_BILINEAR, null, null, null as DoubleArray?,
             )
             if (scaler == null) {
-                lastError = "sws_getContext failed for ${w}x$h fmt=${src.format()}"
+                lastError = "sws_getContext failed for ${w}x$h fmt=$srcFmt"
                 return false
             }
             sws = scaler
             swsW = w
             swsH = h
+            swsSrcFmt = srcFmt
         }
 
         // sws_scale 需要源/目的平面指针数组与行距数组。AVFrame 的 data/linesize 自带源侧信息，
-        // 目的侧是单个紧密打包的 BGRA 平面。
-        val srcData = PointerPointer<BytePointer>(4)
-        val srcStride = IntPointer(4)
+        // 目的侧是单个紧密打包的 BGRA 平面。复用在 open() 中预分配的数组避免每帧 JNI 分配。
+        val srcData = srcDataPtrs ?: PointerPointer<BytePointer>(4).also { srcDataPtrs = it }
+        val srcStride = srcStrides ?: IntPointer(4).also { srcStrides = it }
         for (i in 0 until 4) {
             srcData.put(i.toLong(), src.data(i))
             srcStride.put(i.toLong(), src.linesize(i))
         }
-        val dstData = PointerPointer<BytePointer>(4)
-        val dstStride = IntPointer(4)
+        val dstData = dstDataPtrs ?: PointerPointer<BytePointer>(4).also { dstDataPtrs = it }
+        val dstStride = dstStrides ?: IntPointer(4).also { dstStrides = it }
         val dstPtr = BytePointer(out)
         dstData.put(0L, dstPtr)
         dstStride.put(0L, w * 4)
 
         val scaled = swscale.sws_scale(scaler, srcData, srcStride, 0, h, dstData, dstStride)
+        dstPtr.close()
         if (scaled <= 0) {
             lastError = "sws_scale returned $scaled"
             return false
@@ -507,14 +527,24 @@ internal class AndroidMediaCodecHwSolver(
             frame?.let { avutil.av_frame_free(it) }
             packet?.let { avcodec.av_packet_free(it) }
             ctx?.let { avcodec.avcodec_free_context(it) }
+            srcDataPtrs?.close()
+            srcStrides?.close()
+            dstDataPtrs?.close()
+            dstStrides?.close()
         }.onFailure { logger.warn("close() partially failed: ${it.message}") }
         sws = null
         swsW = 0
         swsH = 0
+        swsSrcFmt = -1
         swFrame = null
         frame = null
         packet = null
         ctx = null
+        srcDataPtrs = null
+        srcStrides = null
+        dstDataPtrs = null
+        dstStrides = null
+        scratchPacketBytes = ByteArray(0)
         outBuffer = null
     }
 

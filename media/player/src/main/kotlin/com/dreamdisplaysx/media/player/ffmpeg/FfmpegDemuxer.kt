@@ -35,6 +35,7 @@ import org.bytedeco.ffmpeg.global.avformat
 import org.bytedeco.ffmpeg.global.avutil
 import org.bytedeco.javacpp.BytePointer
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -84,6 +85,10 @@ internal class FfmpegDemuxer(
 
     /** 复用的读包缓冲。 */
     private var packet: AVPacket? = null
+
+    /** 复用的包视图直存缓冲与中转数组，避免每包 allocateDirect + ByteArray 分配。 */
+    private var packetDirectBuf: ByteBuffer? = null
+    private var packetScratchBytes: ByteArray = ByteArray(0)
 
     /** 最近一次失败原因，供诊断。 */
     @Volatile
@@ -331,12 +336,18 @@ internal class FfmpegDemuxer(
         if (size <= 0) return null
         val ptr: BytePointer = p.data()
         if (ptr.isNull) return null
-        // 从 native 内存读进一个临时数组，再交给解码器；ByteBuffer 必须是 direct 的
-        // (allocateDirect)，因为 uploader / BytePointer.put 路径都按 direct 缓冲处理。
-        val tmp = ByteArray(size)
-        ptr.get(tmp, 0, size)
-        val out = ByteBuffer.allocateDirect(size)
-        out.put(tmp, 0, size)
+        // 复用按需扩容的 direct ByteBuffer 与中转数组，避免每帧视频包都产生 native/heap 分配。
+        if (packetScratchBytes.size < size) {
+            packetScratchBytes = ByteArray(size)
+        }
+        ptr.get(packetScratchBytes, 0, size)
+        var out = packetDirectBuf
+        if (out == null || out.capacity() < size) {
+            out = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
+            packetDirectBuf = out
+        }
+        out.clear()
+        out.put(packetScratchBytes, 0, size)
         out.flip()
         return out
     }
@@ -445,6 +456,8 @@ internal class FfmpegDemuxer(
             fmtCtx?.let { avformat.avformat_close_input(it) }
         }.onFailure { logger.warn("close() partially failed: ${it.message}") }
         packet = null
+        packetDirectBuf = null
+        packetScratchBytes = ByteArray(0)
         fmtCtx = null
         videoStreamIndex = -1
         clearAudioStream()
