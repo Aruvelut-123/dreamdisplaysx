@@ -1,6 +1,7 @@
 package com.dreamdisplaysx.media.player.ffmpeg
 
 import com.dreamdisplaysx.util.log.DreamLog
+import java.io.ByteArrayOutputStream
 import org.bytedeco.ffmpeg.avcodec.AVCodec
 import org.bytedeco.ffmpeg.avcodec.AVCodecContext
 import org.bytedeco.ffmpeg.avcodec.AVCodecParameters
@@ -46,6 +47,7 @@ internal class FfmpegAudioDecoder(
     private var codecCtx: AVCodecContext? = null
     private var swr: SwrContext? = null
     private var frame: AVFrame? = null
+    private var outFrame: AVFrame? = null
 
     /** Output sample rate; [TARGET_RATE] unless a test asserts otherwise. */
     val sampleRate: Int get() = TARGET_RATE
@@ -117,7 +119,8 @@ internal class FfmpegAudioDecoder(
                 return false
             }
             frame = avutil.av_frame_alloc()
-            if (frame == null) {
+            outFrame = avutil.av_frame_alloc()
+            if (frame == null || outFrame == null) {
                 lastError = "av_frame_alloc returned null"
                 close()
                 return false
@@ -223,14 +226,23 @@ internal class FfmpegAudioDecoder(
 
     /** Pulls however many frames the decoder has ready and converts them all into one buffer. */
     private fun receiveFrames(ctx: AVCodecContext, f: AVFrame, resampler: SwrContext): DecodedPcm? {
-        var collected: ByteArray? = null
+        var firstChunk: ByteArray? = null
+        var multiOut: ByteArrayOutputStream? = null
         while (true) {
             val rc = avcodec.avcodec_receive_frame(ctx, f)
             if (rc < 0) break
             val chunk = convert(f, resampler) ?: continue
-            collected = if (collected == null) chunk else collected + chunk
+            if (firstChunk == null) {
+                firstChunk = chunk
+            } else {
+                val baos = multiOut ?: ByteArrayOutputStream(firstChunk.size + chunk.size).also {
+                    it.write(firstChunk)
+                    multiOut = it
+                }
+                baos.write(chunk)
+            }
         }
-        val pcm = collected ?: return null
+        val pcm = multiOut?.toByteArray() ?: firstChunk ?: return null
         return DecodedPcm(pcm, sampleRate, channels)
     }
 
@@ -250,37 +262,40 @@ internal class FfmpegAudioDecoder(
         // interleaved input by hand from plane 0 would silently play half the
         // sound (and half of it at the wrong rate). The frame-level overload
         // reads the plane layout from the frame itself.
-        val outFrame = avutil.av_frame_alloc() ?: return null
+        val out = outFrame ?: return null
+        avutil.av_frame_unref(out)
         try {
-            outFrame.format(avutil.AV_SAMPLE_FMT_S16)
-            outFrame.sample_rate(TARGET_RATE)
-            avutil.av_channel_layout_default(outFrame.ch_layout(), TARGET_CHANNELS)
-            outFrame.nb_samples(maxOut)
-            if (avutil.av_frame_get_buffer(outFrame, 0) < 0) return null
+            out.format(avutil.AV_SAMPLE_FMT_S16)
+            out.sample_rate(TARGET_RATE)
+            avutil.av_channel_layout_default(out.ch_layout(), TARGET_CHANNELS)
+            out.nb_samples(maxOut)
+            if (avutil.av_frame_get_buffer(out, 0) < 0) return null
 
-            val rc = swresample.swr_convert_frame(resampler, outFrame, f)
+            val rc = swresample.swr_convert_frame(resampler, out, f)
             if (rc < 0) return null
-            val produced = outFrame.nb_samples()
+            val produced = out.nb_samples()
             if (produced <= 0) return null
 
             // Interleaved S16 stereo: every sample is in plane 0, `produced`
             // frames of `bytesPerFrame` bytes.
-            val plane = outFrame.data(0) ?: return null
-            val out = ByteArray(produced * bytesPerFrame)
-            plane.get(out, 0, out.size)
-            return out
+            val plane = out.data(0) ?: return null
+            val pcm = ByteArray(produced * bytesPerFrame)
+            plane.get(pcm, 0, pcm.size)
+            return pcm
         } finally {
-            runCatching { avutil.av_frame_free(outFrame) }
+            avutil.av_frame_unref(out)
         }
     }
 
     /** Frees every native resource. Repeat calls are safe. */
     override fun close() {
         runCatching {
+            outFrame?.let { avutil.av_frame_free(it) }
             frame?.let { avutil.av_frame_free(it) }
             swr?.let { swresample.swr_free(it) }
             codecCtx?.let { avcodec.avcodec_free_context(it) }
         }.onFailure { logger.warn("{} audio decoder close partially failed: {}", debugLabel, it.message) }
+        outFrame = null
         frame = null
         swr = null
         codecCtx = null
