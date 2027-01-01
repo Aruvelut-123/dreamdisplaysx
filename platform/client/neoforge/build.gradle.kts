@@ -1,4 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
+import support.shadow.dreamDisplaysBundledJniShimPlatforms
+import support.shadow.includeFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -90,6 +92,13 @@ configurations.all {
     resolutionStrategy.force("org.slf4j:slf4j-api:2.0.9")
 }
 
+// JavaCPP / FFmpeg JNI shims for the non-Windows platforms. The downloaded FFmpeg
+// runtime archives for those platforms contain no shims, only the FFmpeg libraries.
+val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
 dependencies {
     "javaNewerCompileApis"(libs.platformweaverAnnotations)
     compileOnly(files(configurations.getByName("javaNewerCompileApis")))
@@ -153,6 +162,10 @@ dependencies {
     shadow(libs.zxingCore)
     shadow(libs.javacpp)
     shadow(libs.ffmpeg)
+    dreamDisplaysBundledJniShimPlatforms.forEach { platform ->
+        add(ffmpegJniShims.name, "org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$platform")
+        add(ffmpegJniShims.name, "org.bytedeco:javacpp:${libs.versions.javacpp.get()}:$platform")
+    }
 }
 
 neoForge {
@@ -236,6 +249,7 @@ tasks.shadowJar {
     archiveBaseName.set("dreamdisplaysx-neoforge")
     archiveVersion.set("$activeStonecutterVersion-${rootProject.version}")
     includeDreamDisplaysXSharedContents()
+    includeFfmpegJniShims(ffmpegJniShims.elements)
     relocateDreamDisplaysXSharedPackages()
     from(tasks.named("jarJar")) {
         exclude("META-INF/jarjar/sqlite-jdbc-*.jar")

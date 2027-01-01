@@ -2,6 +2,8 @@ package support.shadow
 
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import org.gradle.api.file.CopySpec
+import org.gradle.api.file.FileSystemLocation
+import org.gradle.api.provider.Provider
 
 val dreamDisplaysSharedModules = listOf(
     ":platform:client:common",
@@ -95,6 +97,36 @@ val dreamDisplaysSqliteNativeExcludes = listOf(
     "org/sqlite/native/Windows/armv7/**",
     "org/sqlite/native/Windows/aarch64/**",
 )
+
+/**
+ * Platforms whose JavaCPP JNI shims are bundled inside the client mod jars.
+ *
+ * Windows FFmpeg archives already carry their JNI DLLs (built by
+ * `native/ffmpeg/build.sh`); the Linux/macOS/Android archives built there only
+ * contain the FFmpeg shared libraries. The names below are bytedeco's platform
+ * classifier names (e.g. `linux-arm64`, not the runtime's `aarch64` spelling).
+ */
+val dreamDisplaysBundledJniShimPlatforms = listOf(
+    "linux-x86_64",
+    "linux-arm64",
+    "macosx-x86_64",
+    "macosx-arm64",
+    "android-arm64",
+    "android-x86_64",
+)
+
+/**
+ * Adds the `libjni*` entries of the resolved bytedeco classifier jars in
+ * [shimArchives] to this ShadowJar.
+ *
+ * Only the JavaCPP JNI wrappers are bundled here; the FFmpeg shared libraries
+ * themselves still come from the downloaded runtime archive.
+ */
+fun ShadowJar.includeFfmpegJniShims(shimArchives: Provider<Set<FileSystemLocation>>) {
+    from(shimArchives.map { files -> files.map { this.project.zipTree(it.asFile) } }) {
+        include("**/libjni*")
+    }
+}
 
 /** Includes the shared `:core`/`:api`/`:util`/`:media:*` modules and third-party dependencies in a fat loader jar. */
 fun ShadowJar.includeDreamDisplaysXSharedContents() {

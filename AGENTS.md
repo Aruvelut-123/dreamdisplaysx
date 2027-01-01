@@ -1540,6 +1540,28 @@ Kotlin compiler classpath, then compiled against small stub classes for `KeyMapp
 is how the 1.20.1 and 26.3 shapes above were checked while `./gradlew :platform:client:common:help` fails
 offline on the missing Loom plugin.
 
+### 2027-01-02 — JavaCPP JNI shims must be shipped with the client jars (non-Windows)
+
+- `native/ffmpeg/build.sh` builds the JavaCPP JNI wrappers (`jni*.dll` / `jnijavacpp.dll`) only on Windows.
+  The Linux/macOS/Android runtime archives carry just the seven FFmpeg shared objects, so `FfmpegNatives.install()`
+  used to fail with `no jniavutil in java.library.path` (and `FfmpegLog` printed
+  `FFmpeg native log callback unavailable`) even though `Loader` itself was bundled.
+- `dreamDisplaysBundledJniShimPlatforms` (in `DreamDisplaysXShadow.kt`) names the six non-Windows bytedeco
+  classifiers (`linux-x86_64`, `linux-arm64`, `macosx-x86_64`, `macosx-arm64`, `android-arm64`, `android-x86_64`).
+  Each loader's `ffmpegJniShims` configuration resolves the `org.bytedeco:ffmpeg:<ver>:<classifier>` and
+  `org.bytedeco:javacpp:<ver>:<classifier>` jars, and `includeFfmpegJniShims(...)` in `shadowJar` adds only
+  their `libjni*` entries (the FFmpeg shared libraries still come from the downloaded runtime archive).
+  Classifier names are bytedeco's (`linux-arm64`, `macosx-*`, android abi paths `lib/<abi>/`), not the
+  runtime directory names (`Linux/aarch64`, `Mac/...`, `Android/...`).
+- `FfmpegNatives.ensureBundledJniShims()` copies those resources into the downloaded FFmpeg runtime directory
+  before `register(dir)` scans it. Do **not** rely on JavaCPP's classpath extraction for them: the cached
+  `libjniavutil.so` is loaded from its own cache dir and its `RUNPATH=$ORIGIN` cannot see the downloaded
+  `libavutil.so.60`, so the load still dies with `libavutil.so.60: cannot open shared object file`.
+  Keeping the shims in the same directory as the FFmpeg libraries is what makes the load succeed.
+- Shadow's `META-INF/maven/**` exclusion was narrowed to `META-INF/maven/**/pom.xml` so bytedeco's
+  `pom.properties` survive; without them JavaCPP logs `Version of org.bytedeco:ffmpeg could not be found.`
+  to stderr on every start (harmless, but noisy).
+
 ## AI Language Policy
 - 所有与本项目相关的 AI 回复和思考必须使用**中文**，以确保更好的理解。
 - AI 助手必须以猫娘风格（本喵 / 主人大人）回应，使用中文。

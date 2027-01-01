@@ -57,6 +57,41 @@ class FfmpegShadowWiringTest {
         }
     }
 
+    @Test
+    fun `every client loader bundles the non-Windows JavaCPP JNI shims`() {
+        val shadowFile = File(repoRoot(), "gradle/src/main/kotlin/support/shadow/DreamDisplaysXShadow.kt")
+        assertTrue(shadowFile.isFile, "DreamDisplaysXShadow.kt is missing")
+        val shadowText = shadowFile.readText()
+        val platforms = extractListBody(shadowText, "dreamDisplaysBundledJniShimPlatforms")
+        for (platform in listOf(
+            "linux-x86_64", "linux-arm64", "macosx-x86_64", "macosx-arm64", "android-arm64", "android-x86_64",
+        )) {
+            assertTrue(
+                platforms.contains("\"$platform\""),
+                "dreamDisplaysBundledJniShimPlatforms must include $platform",
+            )
+        }
+        assertTrue(
+            shadowText.contains("include(\"**/libjni*\")"),
+            "includeFfmpegJniShims must only add libjni* entries",
+        )
+
+        for (loader in listOf("fabric", "neoforge", "forge")) {
+            val buildFile = File(repoRoot(), "platform/client/$loader/build.gradle.kts")
+            assertTrue(buildFile.isFile, "missing $loader build script")
+            val text = buildFile.readText()
+            assertTrue(
+                text.contains("configurations.create(\"ffmpegJniShims\")") &&
+                    text.contains("includeFfmpegJniShims(ffmpegJniShims.elements)"),
+                "platform/client/$loader/build.gradle.kts must bundle the JavaCPP JNI shims into shadowJar",
+            )
+            assertTrue(
+                text.contains("dreamDisplaysBundledJniShimPlatforms.forEach"),
+                "platform/client/$loader/build.gradle.kts must resolve the shim classifiers",
+            )
+        }
+    }
+
     private fun extractListBody(source: String, propertyName: String): String {
         val marker = "val $propertyName = listOf("
         val start = source.indexOf(marker)

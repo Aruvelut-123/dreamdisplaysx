@@ -1,4 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
+import support.shadow.dreamDisplaysBundledJniShimPlatforms
+import support.shadow.includeFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -96,6 +98,13 @@ configurations.all {
 // Declared once by dreamdisplaysx.kotlin-conventions; reused here.
 val javaNewerCompileApis: Configuration = configurations.getByName("javaNewerCompileApis")
 
+// JavaCPP / FFmpeg JNI shims for the non-Windows platforms. The downloaded FFmpeg
+// runtime archives for those platforms contain no shims, only the FFmpeg libraries.
+val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
 dependencies {
     javaNewerCompileApis(libs.platformweaverAnnotations)
     compileOnly(files(javaNewerCompileApis))
@@ -166,6 +175,10 @@ dependencies {
     shadow(libs.sqliteJdbc)
     shadow(libs.javacpp)
     shadow(libs.ffmpeg)
+    dreamDisplaysBundledJniShimPlatforms.forEach { platform ->
+        add(ffmpegJniShims.name, "org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$platform")
+        add(ffmpegJniShims.name, "org.bytedeco:javacpp:${libs.versions.javacpp.get()}:$platform")
+    }
     scVersions.getOrNull("joml.version")?.let { shadow("org.joml:joml:$it") }
 }
 
@@ -270,6 +283,7 @@ tasks.shadowJar {
     archiveClassifier.set("dev-shadow")
     destinationDirectory.set(layout.buildDirectory.dir("devlibs"))
     includeDreamDisplaysXSharedContents()
+    includeFfmpegJniShims(ffmpegJniShims.elements)
     relocateDreamDisplaysXSharedPackages()
     if (scVersions.getOrNull("joml.version") != null) {
         dependencies { include(dependency("org.joml:joml")) }

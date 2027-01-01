@@ -1,4 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
+import support.shadow.dreamDisplaysBundledJniShimPlatforms
+import support.shadow.includeFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -113,6 +115,13 @@ configurations.register("mappedFabricApiElements") {
     extendsFrom(configurations.getByName("modCompileClasspathMapped"))
 }
 
+// JavaCPP / FFmpeg JNI shims for the non-Windows platforms. The downloaded FFmpeg
+// runtime archives for those platforms contain no shims, only the FFmpeg libraries.
+val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
 dependencies {
     "javaNewerCompileApis"(libs.platformweaverAnnotations)
     compileOnly(files(configurations.getByName("javaNewerCompileApis")))
@@ -190,6 +199,10 @@ dependencies {
     shadow(libs.zxingCore)
     shadow(libs.javacpp)
     shadow(libs.ffmpeg)
+    dreamDisplaysBundledJniShimPlatforms.forEach { platform ->
+        add(ffmpegJniShims.name, "org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$platform")
+        add(ffmpegJniShims.name, "org.bytedeco:javacpp:${libs.versions.javacpp.get()}:$platform")
+    }
     // Bundled only where Minecraft has no JOML of its own; elsewhere the references are Minecraft's
     scVersions.getOrNull("joml.version")?.let { shadow("org.joml:joml:$it") }
 }
@@ -238,6 +251,7 @@ tasks.shadowJar {
         destinationDirectory.set(layout.buildDirectory.dir("devlibs"))
     }
     includeDreamDisplaysXSharedContents()
+    includeFfmpegJniShims(ffmpegJniShims.elements)
     relocateDreamDisplaysXSharedPackages()
     if (scVersions.getOrNull("joml.version") != null) {
         relocate("org.joml", "com.dreamdisplaysx.libs.org.joml")

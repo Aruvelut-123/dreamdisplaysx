@@ -54,6 +54,18 @@ internal object FfmpegNatives {
     @Volatile
     private var installed = false
 
+    /** Library stems of the JavaCPP / FFmpeg JNI shims bundled for non-Windows platforms. */
+    private val JNI_SHIM_STEMS = listOf(
+        "jniavcodec",
+        "jniavdevice",
+        "jniavfilter",
+        "jniavformat",
+        "jniavutil",
+        "jniswresample",
+        "jniswscale",
+        "jnijavacpp",
+    )
+
     /**
      * Registers the downloaded runtime with JavaCPP, once.
      *
@@ -74,6 +86,7 @@ internal object FfmpegNatives {
                 )
                 return false
             }
+            ensureBundledJniShims(dir)
             val count = try {
                 register(dir)
             } catch (e: Throwable) {
@@ -242,5 +255,62 @@ internal object FfmpegNatives {
             else -> "x86_64"
         }
         return "$os-$arch"
+    }
+
+    /**
+     * Copies the JavaCPP JNI shims bundled inside the mod jar into [dir] when the
+     * downloaded runtime archive does not already contain them.
+     *
+     * The non-Windows FFmpeg archives built by `native/ffmpeg/build.sh` only carry
+     * the FFmpeg shared objects; the JavaCPP presets additionally need their JNI
+     * wrappers (`libjni*.so/.dylib` plus JavaCPP's `libjnijavacpp`). They are
+     * copied next to the FFmpeg libraries so the wrappers' `$ORIGIN` /
+     * `@loader_path` runpath resolves `libavutil.so.60` etc. from that directory.
+     */
+    private fun ensureBundledJniShims(dir: File) {
+        val platform = platformDirName()
+        if (platform.startsWith("windows-")) return
+        var extracted = 0
+        for (stem in JNI_SHIM_STEMS) {
+            val resource = bundledJniShimResource(platform, stem) ?: continue
+            val fileName = resource.substringAfterLast('/')
+            val target = File(dir, fileName)
+            if (target.isFile && target.length() > 0L) continue
+            val stream = runCatching { javaClass.getResourceAsStream("/$resource") }.getOrNull() ?: continue
+            try {
+                val tmp = File(dir, "$fileName.tmp")
+                stream.use { input -> tmp.outputStream().use { output -> input.copyTo(output) } }
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                extracted++
+            } catch (t: Throwable) {
+                logger.warn("Could not extract bundled JNI shim {} into {}: {}", fileName, dir, t.message)
+            }
+        }
+        if (extracted > 0) {
+            logger.info("Extracted {} bundled JavaCPP JNI shims into {}", extracted, dir)
+        }
+    }
+
+    /**
+     * Classpath resource of a bundled JNI shim inside the mod jar, mirroring
+     * bytedeco's classifier-jar layout: desktop jars keep
+     * `org/bytedeco/{ffmpeg,javacpp}/<platform>/`, Android keeps `lib/<abi>/`.
+     * Returns `null` for Windows, whose runtime archives ship their own JNI DLLs.
+     */
+    internal fun bundledJniShimResource(platform: String, stem: String): String? {
+        if (platform.startsWith("windows-")) return null
+        val suffix = if (platform.startsWith("macosx-")) "dylib" else "so"
+        val fileName = "lib$stem.$suffix"
+        val androidAbi = when (platform) {
+            "android-arm64" -> "arm64-v8a"
+            "android-x86_64" -> "x86_64"
+            else -> null
+        }
+        if (androidAbi != null) return "lib/$androidAbi/$fileName"
+        val group = if (stem == "jnijavacpp") "javacpp" else "ffmpeg"
+        return "org/bytedeco/$group/$platform/$fileName"
     }
 }

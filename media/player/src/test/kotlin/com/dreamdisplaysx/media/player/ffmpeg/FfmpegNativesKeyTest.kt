@@ -101,4 +101,44 @@ class FfmpegNativesKeyTest {
         assertNull(FfmpegNatives.libraryKey("config.something"))
         assertNull(FfmpegNatives.libraryKey("lib.so"))
     }
+
+    // ── Bundled JavaCPP JNI shim resources ─────────────────────────────────
+
+    @Test
+    fun `desktop jni shims use the bytedeco resource layout`() {
+        assertEquals(
+            "org/bytedeco/ffmpeg/linux-x86_64/libjniavutil.so",
+            FfmpegNatives.bundledJniShimResource("linux-x86_64", "jniavutil"),
+        )
+        assertEquals(
+            "org/bytedeco/javacpp/linux-x86_64/libjnijavacpp.so",
+            FfmpegNatives.bundledJniShimResource("linux-x86_64", "jnijavacpp"),
+        )
+        assertEquals(
+            "org/bytedeco/ffmpeg/macosx-arm64/libjniavcodec.dylib",
+            FfmpegNatives.bundledJniShimResource("macosx-arm64", "jniavcodec"),
+        )
+        assertEquals(
+            "org/bytedeco/javacpp/macosx-arm64/libjnijavacpp.dylib",
+            FfmpegNatives.bundledJniShimResource("macosx-arm64", "jnijavacpp"),
+        )
+    }
+
+    @Test
+    fun `android jni shims use the abi resource layout`() {
+        assertEquals(
+            "lib/arm64-v8a/libjniavutil.so",
+            FfmpegNatives.bundledJniShimResource("android-arm64", "jniavutil"),
+        )
+        assertEquals(
+            "lib/x86_64/libjnijavacpp.so",
+            FfmpegNatives.bundledJniShimResource("android-x86_64", "jnijavacpp"),
+        )
+    }
+
+    @Test
+    fun `windows jni shims come from the native runtime archive`() {
+        assertNull(FfmpegNatives.bundledJniShimResource("windows-x86_64", "jniavutil"))
+        assertNull(FfmpegNatives.bundledJniShimResource("windows-arm64", "jniavcodec"))
+    }
 }
