@@ -128,6 +128,8 @@ dependencies {
     vendoredLibraries(libs.exposedJdbc)
     vendoredLibraries(libs.exposedMigrationJdbc)
     vendoredLibraries(libs.hikari)
+    vendoredLibraries(libs.javacpp)
+    vendoredLibraries(libs.ffmpeg)
     shadow(project(":core"))
     shadow(project(":api"))
     shadow(project(":util"))
@@ -149,6 +151,8 @@ dependencies {
     shadow(libs.exposedMigrationJdbc)
     shadow(libs.hikari)
     shadow(libs.zxingCore)
+    shadow(libs.javacpp)
+    shadow(libs.ffmpeg)
 }
 
 neoForge {

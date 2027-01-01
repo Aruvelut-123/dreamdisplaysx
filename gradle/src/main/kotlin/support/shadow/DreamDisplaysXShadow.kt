@@ -44,9 +44,14 @@ val dreamDisplaysShadedDependencies = listOf(
     "com.zaxxer:HikariCP",
     "com.google.protobuf:protobuf-javalite",
     "com.google.zxing:core",
+    "org.bytedeco:javacpp",
+    "org.bytedeco:ffmpeg",
 )
 
-/** Packages relocated under `com.dreamdisplaysx.libs` in every fat loader jar. */
+/** Packages relocated under `com.dreamdisplaysx.libs` in every fat loader jar.
+ *  `org.bytedeco` (javacpp / ffmpeg) is intentionally NOT relocated: the downloaded
+ *  FFmpeg JNI shims bind directly to `Java_org_bytedeco_*` symbols and `FfmpegNatives`
+ *  reflects into `org.bytedeco.javacpp.Loader` in the unnamed module. */
 val dreamDisplaysShadedPackages = listOf(
     "org.apache.commons.compress",
     "org.tukaani.xz",

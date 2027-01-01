@@ -136,6 +136,8 @@ dependencies {
     vendoredLibraries(libs.hikari)
     scVersions.getOrNull("joml.version")?.let { vendoredLibraries("org.joml:joml:$it") }
     vendoredLibraries(libs.tukaaniXz)
+    vendoredLibraries(libs.javacpp)
+    vendoredLibraries(libs.ffmpeg)
     shadow(project(":core"))
     shadow(project(":api"))
     shadow(project(":util"))
@@ -162,6 +164,8 @@ dependencies {
     // lookup fails with `java.sql.SQLException: No suitable driver`. `excludeDreamDisplaysXSqliteNativeExtras()`
     // trims the native binaries for platforms this mod never runs on.
     shadow(libs.sqliteJdbc)
+    shadow(libs.javacpp)
+    shadow(libs.ffmpeg)
     scVersions.getOrNull("joml.version")?.let { shadow("org.joml:joml:$it") }
 }
 

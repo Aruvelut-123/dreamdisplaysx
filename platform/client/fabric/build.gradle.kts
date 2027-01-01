@@ -188,6 +188,8 @@ dependencies {
     shadow(libs.exposedMigrationJdbc)
     shadow(libs.hikari)
     shadow(libs.zxingCore)
+    shadow(libs.javacpp)
+    shadow(libs.ffmpeg)
     // Bundled only where Minecraft has no JOML of its own; elsewhere the references are Minecraft's
     scVersions.getOrNull("joml.version")?.let { shadow("org.joml:joml:$it") }
 }
