@@ -5,6 +5,7 @@ import java.util.Map;
 import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.Loader;
 import static org.bytedeco.ffmpeg.global.avcodec.*;
+import static org.bytedeco.ffmpeg.global.avformat.*;
 import static org.bytedeco.ffmpeg.global.avutil.*;
 
 // The native archive, not a Maven native classifier or the toolchain PATH,
@@ -45,8 +46,11 @@ public final class WindowsJniSmoke {
                 throw new AssertionError("Unexpected library for " + module + ": " + library);
             }
         }
-        if ((avcodec_version() >>> 16) != 62 || (avutil_version() >>> 16) != 60) {
+        if ((avcodec_version() >>> 16) != 62 || (avformat_version() >>> 16) != 62 || (avutil_version() >>> 16) != 60) {
             throw new AssertionError("Unexpected FFmpeg ABI");
+        }
+        if (!"https".equals(avio_find_protocol_name("https://example.com"))) {
+            throw new AssertionError("Missing https/TLS protocol in avformat");
         }
         var decoder = avcodec_find_decoder(AV_CODEC_ID_H264);
         if (decoder == null || decoder.isNull()) throw new AssertionError("Missing H.264 decoder");

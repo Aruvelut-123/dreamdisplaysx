@@ -2,10 +2,9 @@ package com.dreamdisplaysx.media.player.ffmpeg
 
 import com.dreamdisplaysx.util.log.DreamLog
 import com.dreamdisplaysx.util.log.LogRotation
-import org.bytedeco.ffmpeg.avutil.Callback_Pointer_int_BytePointer_Pointer
+import org.bytedeco.ffmpeg.avutil.LogCallback
 import org.bytedeco.ffmpeg.global.avutil
 import org.bytedeco.javacpp.BytePointer
-import org.bytedeco.javacpp.Pointer
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
@@ -17,7 +16,8 @@ import java.time.LocalTime
 /**
  * FFmpeg 原生库日志的终点。
  *
- * 与旧 libvlc 会话的 `libvlc.log` 一一对应：`av_log_set_callback` 拿到 FFmpeg 自己
+ * 与旧 libvlc 会话的 `libvlc.log` 一一对应：bytedeco 的 `setLogCallback`（基于
+ * `log_callback.h` 的格式化包装）拿到 FFmpeg 自己
  * （avformat / avcodec / swscale / swresample）输出的每一行，写进
  * `logs/ffmpeg.log`，启动时把上一轮的文件轮转成 `.gz`。默认只记 warning 及以上，
  * `-Ddreamdisplaysx.verboseFfmpeg=true` 打开 info 级别的详细日志——跟以前
@@ -48,8 +48,14 @@ internal object FfmpegLog {
     @Volatile
     private var writer: PrintWriter? = null
 
-    /** 回调必须被强引用，否则 JavaCPP 的 trampoline 会被 GC 回收。 */
-    private var callback: Callback_Pointer_int_BytePointer_Pointer? = null
+    /**
+     * 回调必须被强引用，否则 JavaCPP 的 trampoline 会被 GC 回收。
+     * 使用 bytedeco 的 [LogCallback]（底层 `log_callback.h` 已用
+     * `av_log_format_line` 格式化好整行），不要直接拿裸的 `av_log_set_callback`
+     * 回调：那拿到的是 format string，且 FFmpeg 会用 `av_log(NULL, ...)` 传入空
+     * `avcl`，Kotlin 非空参数检查会在回调进入 try/catch 前抛 NPE，跨 C 栈就 abort。
+     */
+    private var callback: LogCallback? = null
 
     private val stampFormat = java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
 
@@ -64,8 +70,8 @@ internal object FfmpegLog {
         if (installed) return
         try {
             writer = openLogFile()
-            val cb = object : Callback_Pointer_int_BytePointer_Pointer() {
-                override fun call(avcl: Pointer, level: Int, message: BytePointer, fmt: Pointer) {
+            val cb = object : LogCallback() {
+                override fun call(level: Int, message: BytePointer?) {
                     try {
                         val text = message?.string?.trim()
                         if (!text.isNullOrEmpty()) writeLine(level, text)
@@ -76,7 +82,7 @@ internal object FfmpegLog {
             }
             callback = cb
             avutil.av_log_set_level(if (verbose) avutil.AV_LOG_INFO else DEFAULT_LEVEL)
-            avutil.av_log_set_callback(cb)
+            avutil.setLogCallback(cb)
             installed = true
             logger.info("FFmpeg native logging enabled (level={})", if (verbose) "info" else "warning")
         } catch (t: Throwable) {

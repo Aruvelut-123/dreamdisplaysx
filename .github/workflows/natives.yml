@@ -133,7 +133,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config nasm yasm \
+            build-essential cmake pkg-config nasm yasm \
             ${{ matrix.ffmpeg.platform == 'linux-aarch64' && 'gcc-aarch64-linux-gnu g++-aarch64-linux-gnu' || '' }}
           # Note: VA-API/VDPAU headers are optional: build.sh explicitly disables those
           # backends to avoid configure failures when headers exist but runtime libs are missing.

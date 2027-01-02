@@ -99,6 +99,9 @@ cd "$SRC_DIR"
 # Each would add a cross-compiled dependency per platform, and the playback path
 # only ever decodes, which FFmpeg's own decoders cover.
 #
+# Platform branches below enable only the TLS backend and hardware decoders they
+# actually need, and disable the autodetected external libraries that would
+# otherwise leak CI-runner paths into the shipped binaries (see the per-OS notes).
 CONFIGURE_FLAGS=(
   --prefix="$PREFIX"
   --enable-shared
@@ -113,8 +116,56 @@ CONFIGURE_FLAGS=(
   --enable-runtime-cpudetect
 )
 
+#
+# Build a static, PIC Mbed TLS for the platforms whose TLS backend is Mbed TLS
+# (Linux and Android). It is linked into libavformat, so the shipped FFmpeg
+# libraries support https/tls without depending on a system OpenSSL/Mbed TLS.
+#
+# Usage: build_mbedtls <label> [extra cmake args...]
+# Sets MBEDTLS_PREFIX for the --extra-cflags/--extra-ldflags passed to FFmpeg.
+#
+build_mbedtls() {
+  local label="$1"
+  shift
+  local mbedtls_version="${MBEDTLS_VERSION:-3.6.3}"
+  local mbedtls_src="$WORK/mbedtls-$mbedtls_version"
+  local mbedtls_archive="$WORK/mbedtls-$mbedtls_version.tar.bz2"
+  local mbedtls_build="$WORK/mbedtls-build-$PLATFORM"
+  local mbedtls_prefix="$WORK/mbedtls-install-$PLATFORM"
+
+  echo ">>> Fetching Mbed TLS $mbedtls_version for $PLATFORM ($label)"
+  curl -fL --retry 4 --retry-all-errors --retry-delay 3 -o "$mbedtls_archive" \
+    "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${mbedtls_version}/mbedtls-${mbedtls_version}.tar.bz2"
+  tar -xjf "$mbedtls_archive" -C "$WORK"
+
+  cmake -S "$mbedtls_src" -B "$mbedtls_build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DENABLE_PROGRAMS=OFF \
+    -DENABLE_TESTING=OFF \
+    -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+    -DCMAKE_INSTALL_PREFIX="$mbedtls_prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    "$@"
+  cmake --build "$mbedtls_build" --parallel "$N_JOBS"
+  cmake --install "$mbedtls_build"
+  MBEDTLS_PREFIX="$mbedtls_prefix"
+  ls -1 "$MBEDTLS_PREFIX/lib"
+}
+
 case "$PLATFORM" in
   linux-x86_64|linux-aarch64)
+    if [[ "$PLATFORM" == "linux-aarch64" && "$(uname -m)" != "aarch64" ]]; then
+      cat > "$WORK/mbedtls-aarch64-toolchain.cmake" <<'EOF'
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+EOF
+      build_mbedtls "aarch64-linux-gnu" -DCMAKE_TOOLCHAIN_FILE="$WORK/mbedtls-aarch64-toolchain.cmake"
+    else
+      build_mbedtls "host"
+    fi
     CONFIGURE_FLAGS+=(
       --target-os=linux
       --arch="$TARGET_ARCH"
@@ -126,6 +177,20 @@ case "$PLATFORM" in
       --disable-vaapi
       --disable-vdpau
       --disable-xlib
+      # Do not pick up optional libraries from the Ubuntu runner (libdrm, libxcb,
+      # liblzma...): the distributed runtime must only depend on the base system
+      # libraries every desktop already has. https comes from static Mbed TLS.
+      --disable-libdrm
+      --disable-libxcb
+      --disable-libxcb-shm
+      --disable-libxcb-shape
+      --disable-libxcb-xfixes
+      --disable-lzma
+      --disable-bzlib
+      --disable-sdl2
+      --enable-mbedtls
+      --extra-cflags="-I$MBEDTLS_PREFIX/include"
+      --extra-ldflags="-L$MBEDTLS_PREFIX/lib"
     )
     if [[ "$PLATFORM" == "linux-aarch64" && "$(uname -m)" != "aarch64" ]]; then
       CONFIGURE_FLAGS+=(--cross-prefix="${HOST_TRIPLE}-")
@@ -138,6 +203,17 @@ case "$PLATFORM" in
       --arch="$TARGET_ARCH"
       --enable-videotoolbox
       --enable-audiotoolbox
+      # Use the system Secure Transport; do not link Homebrew's libX11/libxcb/
+      # liblzma that happen to be installed on the GitHub runner.
+      --enable-securetransport
+      --disable-xlib
+      --disable-libxcb
+      --disable-libxcb-shm
+      --disable-libxcb-shape
+      --disable-libxcb-xfixes
+      --disable-lzma
+      --disable-bzlib
+      --disable-sdl2
     )
     if [[ "$PLATFORM" == "macos-aarch64" && "$(uname -m)" != "arm64" ]]; then
       CONFIGURE_FLAGS+=(--cross-prefix="${HOST_TRIPLE}-")
@@ -148,6 +224,18 @@ case "$PLATFORM" in
     CONFIGURE_FLAGS+=(
       --target-os=mingw32
       --arch="$TARGET_ARCH"
+      # Native Windows TLS (Schannel). The external MinGW/MSYS2 libraries that
+      # autodetection would pick up (iconv/zlib/bz2/lzma) are not shipped and
+      # are not available in a player's JVM, so every FFmpeg DLL would fail to
+      # load with "DLL not found".
+      --enable-schannel
+      --disable-iconv
+      --disable-zlib
+      --disable-bzlib
+      --disable-lzma
+      # Win32 threads avoid a libwinpthread-1.dll dependency.
+      --disable-pthreads
+      --enable-w32threads
     )
 
     # probe_tool <candidate>...: first candidate on PATH, else the last one.
@@ -233,7 +321,7 @@ case "$PLATFORM" in
       # libgcc_s_seh-1.dll / libwinpthread-1.dll at load time, which an end user
       # does not have. `-static-libgcc` is enough here because the C runtime is
       # msvcrt (imported from Windows itself).
-      CONFIGURE_FLAGS+=(--extra-ldflags="-static-libgcc")
+      CONFIGURE_FLAGS+=(--extra-ldflags="-static-libgcc" --extra-libs="-Wl,-Bstatic -lwinpthread -Wl,-Bdynamic")
     fi
 
     # d3d11va/dxva2 are autodetected from the mingw headers and back the
@@ -272,6 +360,18 @@ case "$PLATFORM" in
       exit 1
     fi
     API_LEVEL="${ANDROID_API_LEVEL:-24}"
+    # Build a static Mbed TLS for this ABI and link it into libavformat so
+    # https/tls works. Done before exporting CC/CXX so the NDK CMake toolchain
+    # selects its own compiler wrappers.
+    if [[ "$PLATFORM" == "android-arm64" ]]; then
+      MBEDTLS_ABI="arm64-v8a"
+    else
+      MBEDTLS_ABI="x86_64"
+    fi
+    build_mbedtls "$MBEDTLS_ABI" \
+      -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+      -DANDROID_ABI="$MBEDTLS_ABI" \
+      -DANDROID_PLATFORM="android-$API_LEVEL"
     export PATH="$TOOLCHAIN/bin:$PATH"
     # NDK clang wrappers are named <triple><api>-clang.
     export CC="${HOST_TRIPLE}${API_LEVEL}-clang"
@@ -300,6 +400,10 @@ case "$PLATFORM" in
       --disable-lzma
       --disable-iconv
       --disable-libxml2
+      # TLS backend for https (Bilibili DASH manifests/segments are https).
+      --enable-mbedtls
+      --extra-cflags="-I$MBEDTLS_PREFIX/include"
+      --extra-ldflags="-L$MBEDTLS_PREFIX/lib"
     )
     ;;
 
@@ -456,9 +560,32 @@ fi
 # downloader expects the libraries directly in the platform directory, so lift
 # them one level and drop what the runtime never reads.
 echo ">>> Flattening libraries into $OUT_LIBDIR"
-find "$PREFIX/lib" -maxdepth 1 -type f \
-  \( -name '*.so*' -o -name '*.dylib' -o -name '*.dll' \) \
-  -exec cp -f {} "$OUT_LIBDIR/" \;
+if [[ "$PLATFORM" == macos-* ]]; then
+  # Copy each major-version dylib (e.g. libavcodec.62.dylib, matching bytedeco's
+  # @rpath/libavcodec.62.dylib expectations) and rewrite build-prefix install
+  # names to @rpath / @loader_path, then re-sign for Apple Silicon dyld.
+  for link in "$PREFIX/lib"/lib*.[0-9]*.dylib; do
+    [[ -L "$link" ]] || continue
+    base="$(basename "$link")"
+    # Keep only major-version links (libfoo.62.dylib), not full versioned files.
+    [[ "$base" =~ ^lib[a-z]+\.[0-9]+\.dylib$ ]] || continue
+    cp -Lf "$link" "$OUT_LIBDIR/$base"
+  done
+  for dylib in "$OUT_LIBDIR"/*.dylib; do
+    base="$(basename "$dylib")"
+    chmod u+w "$dylib"
+    install_name_tool -id "@rpath/$base" "$dylib"
+    while IFS= read -r dep; do
+      [[ "$dep" == "$PREFIX/lib/"* ]] || continue
+      install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$dylib"
+    done < <(otool -L "$dylib" | tail -n +2 | awk '{print $1}')
+    codesign --force -s - "$dylib"
+  done
+else
+  find "$PREFIX/lib" -maxdepth 1 -type f \
+    \( -name '*.so*' -o -name '*.dylib' -o -name '*.dll' \) \
+    -exec cp -f {} "$OUT_LIBDIR/" \;
+fi
 rm -rf "$PREFIX/include" "$PREFIX/share" "$PREFIX/bin" "$PREFIX/lib"
 
 # ── Verify ──────────────────────────────────────────────────────────────────
@@ -505,9 +632,13 @@ if [[ "$PLATFORM" == windows-* ]]; then
   fi
   SMOKE_CLASSPATH="$JAVA_CPP;$JAVA_FFMPEG"
   MSYS2_ARG_CONV_EXCL='*' "$SMOKE_JAVAC_BIN" -cp "$SMOKE_CLASSPATH" -d "$SMOKE_CLASSES" "$JAVA_SMOKE"
-  MSYS2_ARG_CONV_EXCL='*' "$SMOKE_JAVA_BIN" -cp "$SMOKE_CLASSES;$SMOKE_CLASSPATH" \
+  # Strip MSYS2/MinGW directories from PATH so LoadLibrary cannot silently resolve
+  # runner-only DLLs (libiconv-2, libz-1, libwinpthread-1, libgcc_s_*, etc.).
+  SMOKE_JAVA_DIR="$(dirname "$SMOKE_JAVA_BIN")"
+  PATH="$SMOKE_JAVA_DIR:/c/Windows/System32:/c/Windows" \
+    MSYS2_ARG_CONV_EXCL='*' "$SMOKE_JAVA_BIN" -cp "$SMOKE_CLASSES;$SMOKE_CLASSPATH" \
     WindowsJniSmoke "$JAVA_SMOKE_DIR"
-  echo "  ✓ FFmpeg and JavaCPP JNI DLLs loaded and H.264 decoder opened"
+  echo "  ✓ FFmpeg and JavaCPP JNI DLLs loaded, HTTPS/TLS enabled, and H.264 decoder opened"
 else
   for lib in avcodec avformat avutil swscale swresample avfilter; do
     if ! compgen -G "lib${lib}.*" >/dev/null; then
@@ -515,6 +646,40 @@ else
       exit 1
     fi
   done
+  AVFORMAT_LIB=$(find . -maxdepth 1 -type f -name 'libavformat*' | head -1)
+  if command -v strings >/dev/null 2>&1; then
+    if [[ "$PLATFORM" == macos-* ]]; then
+      if ! strings "$AVFORMAT_LIB" | grep -q "Unable to create SSL context"; then
+        echo "ERROR: Secure Transport TLS missing from $AVFORMAT_LIB" >&2
+        exit 1
+      fi
+    else
+      if ! strings "$AVFORMAT_LIB" | grep -q "mbedtls_ssl_handshake returned"; then
+        echo "ERROR: Mbed TLS missing from $AVFORMAT_LIB" >&2
+        exit 1
+      fi
+    fi
+    echo "  ✓ TLS/HTTPS backend compiled into $AVFORMAT_LIB"
+  fi
+  if [[ "$PLATFORM" == macos-* ]]; then
+    for dylib in *.dylib; do
+      if otool -L "$dylib" | tail -n +2 | grep -qE '/Users/runner|/opt/homebrew|/usr/local/opt|'"$PREFIX"; then
+        echo "ERROR: unexpected external/build-prefix dylib dependency in $dylib:" >&2
+        otool -L "$dylib" >&2
+        exit 1
+      fi
+    done
+    echo "  ✓ macOS dylib install names clean"
+  elif [[ "$PLATFORM" == linux-* ]] && command -v readelf >/dev/null 2>&1; then
+    for so in *.so*; do
+      if readelf -d "$so" | grep -E 'NEEDED' | grep -qE 'libdrm|libxcb|liblzma|libbz2|libX11|libSDL2'; then
+        echo "ERROR: unexpected desktop-runner dependency in $so:" >&2
+        readelf -d "$so" | grep 'NEEDED' >&2
+        exit 1
+      fi
+    done
+    echo "  ✓ Linux ELF dependencies clean"
+  fi
 fi
 
 # The Android build must actually contain the MediaCodec decoders; a silent
