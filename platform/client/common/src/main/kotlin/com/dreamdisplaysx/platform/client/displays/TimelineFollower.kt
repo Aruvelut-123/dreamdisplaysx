@@ -73,7 +73,7 @@ internal class TimelineFollower(private val screen: DisplayScreen) {
 
     /** Applies [packet] once the player is initialized: matches pause state and seeks only when drift leaves the tolerance band. */
     private fun applyPending(packet: Pending) {
-        screen.primeTimelineStart(projectTargetMs(packet) * 1_000_000L)
+        screen.primeTimelineStart(projectTargetMs(packet) * 1_000_000L, advancing = !packet.paused)
         val generation = screen.mediaGeneration
         screen.waitForMFInit {
             if (generation != screen.mediaGeneration || pending?.seq != packet.seq) return@waitForMFInit
@@ -96,9 +96,19 @@ internal class TimelineFollower(private val screen: DisplayScreen) {
                 pending = null
                 return@waitForMFInit
             }
-            // While playing, a not-running clock means the stream is mid-restart; its position is
-            // meaningless, so skip rather than read it as huge drift and seek again.
-            if (!packet.paused && !screen.isClockRunning() && !initialTimeline) return@waitForMFInit
+            // Wait for any in-flight async seek before re-measuring drift.
+            if (!packet.paused && screen.isMediaSeeking()) return@waitForMFInit
+            // While playing, a not-running clock means startStreams()/resume() is still opening;
+            // do not queue a duplicate full-reload seek behind it. Clear the initial-timeline gate
+            // so the first frame can render and let the next DisplaySync measure real drift.
+            if (!packet.paused && !screen.isClockRunning()) {
+                if (initialTimeline) {
+                    screen.primeTimelineStart(projectTargetMs(packet) * 1_000_000L, advancing = true)
+                    screen.markInitialTimelineReady()
+                    pending = null
+                }
+                return@waitForMFInit
+            }
 
             val durationMs = screen.mediaPlayerDurationNanos / 1_000_000L
             val target = wrap(projectTargetMs(packet), packet.loop, durationMs)
@@ -107,8 +117,10 @@ internal class TimelineFollower(private val screen: DisplayScreen) {
             val driftMs = signedDrift(target - localMs, packet.loop, durationMs)
             // driftMs > 0 => player is behind the server; < 0 => player is ahead
 
-            val sinceSeekMs = if (lastSeekNanos == 0L) Long.MAX_VALUE
-            else (System.nanoTime() - lastSeekNanos) / 1_000_000L
+            val effectiveLastSeekNanos = if (lastSeekNanos == 0L) 0L
+            else maxOf(lastSeekNanos, screen.lastMediaSeekCompletedNanos())
+            val sinceSeekMs = if (effectiveLastSeekNanos == 0L) Long.MAX_VALUE
+            else (System.nanoTime() - effectiveLastSeekNanos) / 1_000_000L
             // Always honor the cooldown: re-seeking while a previous correction is still warming up is
             // exactly what makes a cold rejoin thrash. The first correction after a load is exempt
             // (lastSeekNanos == 0), so joining still snaps to live immediately.
@@ -172,7 +184,7 @@ internal class TimelineFollower(private val screen: DisplayScreen) {
 
     companion object {
         /** The player is behind the server by more than this: seek forward to catch up. */
-        private const val CATCH_UP_TOLERANCE_MS = 1_500L
+        private const val CATCH_UP_TOLERANCE_MS = 3_000L
 
         /** The player is ahead by more than this (beyond plausible latency): real desync, hard-correct. */
         private const val AHEAD_TOLERANCE_MS = 3_500L

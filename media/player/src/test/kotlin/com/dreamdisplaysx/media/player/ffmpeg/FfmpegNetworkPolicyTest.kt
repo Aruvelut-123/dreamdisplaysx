@@ -267,4 +267,38 @@ class FfmpegNetworkPolicyTest {
         assertTrue(FfmpegNetworkPolicy.ioOptionsFor("https://example.com/v.mp4", rwTimeoutMicros = 0L).isEmpty())
         assertTrue(FfmpegNetworkPolicy.ioOptionsFor("https://example.com/v.mp4", rwTimeoutMicros = -1L).isEmpty())
     }
+
+    // ---------------------------------------------------------------- reconnectOptionsFor
+
+    @Test
+    fun `http and https receive mid-stream reconnect options without reconnect_on_network_error`() {
+        val expected = listOf(
+            "reconnect" to "1",
+            "reconnect_streamed" to "1",
+            "reconnect_delay_max" to "2",
+            "reconnect_max_retries" to "3",
+        )
+        for (url in listOf(
+            "http://example.com/v.m4s",
+            "https://example.com/v.m4s",
+            " HTTPS://example.com/v.m4s ",
+        )) {
+            val opts = FfmpegNetworkPolicy.reconnectOptionsFor(url)
+            assertEquals(expected, opts, "unexpected reconnect options for $url")
+            assertFalse(opts.any { it.first == "reconnect_on_network_error" })
+        }
+    }
+
+    @Test
+    fun `non-http schemes omit reconnect options`() {
+        for (url in listOf(
+            "file:///tmp/video.mp4",
+            "/tmp/video.mp4",
+            "tcp://example.com:8080",
+            "rtmp://example.com/live/stream",
+            "rtsp://example.com/live/stream",
+        )) {
+            assertTrue(FfmpegNetworkPolicy.reconnectOptionsFor(url).isEmpty(), "expected empty reconnect options for $url")
+        }
+    }
 }

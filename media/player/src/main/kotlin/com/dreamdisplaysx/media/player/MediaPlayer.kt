@@ -157,6 +157,29 @@ class MediaPlayer(
         }
 
         /**
+         * Projects a primed start offset forward by elapsed wall time when [capturedAtNanos] > 0,
+         * clamping below the VOD tail guard when [durationNanos] is known.
+         */
+        internal fun projectPrimedOffset(
+            baseNanos: Long,
+            capturedAtNanos: Long,
+            nowNanos: Long,
+            durationNanos: Long,
+        ): Long {
+            if (baseNanos < 0L) return -1L
+            val projected = if (capturedAtNanos > 0L) {
+                baseNanos + (nowNanos - capturedAtNanos).coerceAtLeast(0L)
+            } else {
+                baseNanos
+            }
+            return if (durationNanos > 0L) {
+                projected.coerceAtMost((durationNanos - SEEK_END_GUARD_NANOS).coerceAtLeast(0L))
+            } else {
+                projected
+            }
+        }
+
+        /**
          * True when [positionNanos] sits at or beyond [durationNanos - SEEK_END_GUARD_NANOS]: a VOD
          * tail position is a stale end-of-stream marker (persisted final position), not a live
          * playback position. Live/unknown durations are never stale. Used by timeline followers to
@@ -225,6 +248,25 @@ class MediaPlayer(
 
     /** Primed start position (if any) for the first live start; cleared after use. */
     private val primedStartPositionNanos = AtomicLong(-1L)
+
+    /** Monotonic capture timestamp for advancing primed offsets (0 = static). */
+    private val primedStartCapturedAtNanos = AtomicLong(0L)
+
+    /** Number of seek tasks currently queued or executing on [controlExecutor]. */
+    private val pendingSeeks = AtomicInteger(0)
+
+    /** Monotonic timestamp when the most recent seek task completed (0 = none). */
+    private val lastSeekCompletedNanos = AtomicLong(0L)
+
+    /** Cached CDN-probed stream set so seek / quality / audio switches reuse the rewritten mirrors. */
+    @Volatile
+    private var lastProbedRawVideoUrl: String? = null
+    @Volatile
+    private var lastProbedRawAudioUrl: String? = null
+    @Volatile
+    private var lastProbedMirrorConfig: String? = null
+    @Volatile
+    private var lastProbedStreamSet: ActiveStreams? = null
 
     /** Cached prepared streams from bootstrap (cleared after use). */
     private val preparedBootstrapRef = AtomicReference(replayBootstrap?.prepared)
@@ -474,7 +516,26 @@ class MediaPlayer(
     }
 
     /** Seeks to an absolute position in nanos. [fire] triggers [DisplayScreen.afterSeek]. */
-    fun seekTo(nanos: Long, fire: Boolean) = safeExecute { doSeek(nanos, fire) }
+    fun seekTo(nanos: Long, fire: Boolean) {
+        pendingSeeks.incrementAndGet()
+        val submitted = safeExecute {
+            try {
+                doSeek(nanos, fire)
+            } finally {
+                lastSeekCompletedNanos.set(System.nanoTime())
+                pendingSeeks.decrementAndGet()
+            }
+        }
+        if (!submitted) {
+            pendingSeeks.decrementAndGet()
+        }
+    }
+
+    /** True while at least one seek task is queued or running. */
+    fun isSeeking(): Boolean = pendingSeeks.get() > 0
+
+    /** Monotonic timestamp when the most recent seek task completed (0 = none). */
+    fun lastSeekCompletedNanos(): Long = lastSeekCompletedNanos.get()
 
     /** Queues only the newest replay render target so slow rendering cannot build a seek backlog. */
     fun seekToLatest(nanos: Long) {
@@ -546,8 +607,11 @@ class MediaPlayer(
     }
 
     /** Primes the first live start offset before initialization opens the decoder. */
-    fun primeStartPosition(nanos: Long) {
-        if (nanos >= 0L && !sessionManager.isPlaying) primedStartPositionNanos.set(nanos)
+    fun primeStartPosition(nanos: Long, advancing: Boolean = false) {
+        if (nanos >= 0L && !sessionManager.isPlaying) {
+            primedStartPositionNanos.set(nanos)
+            primedStartCapturedAtNanos.set(if (advancing) System.nanoTime() else 0L)
+        }
     }
 
     /** True when this player resumed from a cached replay bootstrap (already positioned at the saved time). */
@@ -960,7 +1024,10 @@ class MediaPlayer(
 
             // One-shot consumption: a primed resume position (early-EOS retry, pre-start seek)
             // must not leak into later initializations.
-            val primed = primedStartPositionNanos.getAndSet(-1L).takeIf { it >= 0L } ?: 0L
+            val rawPrimed = primedStartPositionNanos.getAndSet(-1L)
+            val capturedAt = primedStartCapturedAtNanos.getAndSet(0L)
+            val primed = projectPrimedOffset(rawPrimed, capturedAt, System.nanoTime(), durationHintNanos)
+                .takeIf { it >= 0L } ?: 0L
             val requestedOffset = replayBootstrapRef.get()?.positionNanos ?: primed
             // Apply the same VOD tail guard to every cold-start source, including replay and
             // early-EOS recovery bootstrap offsets, rather than only the doPlay() path.
@@ -986,6 +1053,51 @@ class MediaPlayer(
     }
 
     /**
+     * Reuses the cached CDN-probed stream set when raw URLs, mirror config, and host usability
+     * still match; otherwise probes and caches the rewritten streams for start/seek/switches.
+     */
+    private fun probeStreamsForPlayback(streamSet: ActiveStreams): ActiveStreams {
+        val rawVideoUrl = streamSet.currentVideo.url
+        val rawAudioUrl = streamSet.currentAudio.url
+        val mirrorConfig = env.config.bilibiliCdnMirror
+        val cached = lastProbedStreamSet
+        if (cached != null &&
+            lastProbedRawVideoUrl == rawVideoUrl &&
+            lastProbedRawAudioUrl == rawAudioUrl &&
+            lastProbedMirrorConfig == mirrorConfig &&
+            CdnSpeedProbe.isHostUsable(cached.currentVideo.url) &&
+            CdnSpeedProbe.isHostUsable(cached.currentAudio.url)
+        ) {
+            activeVideoUrl = cached.currentVideo.url
+            return cached
+        }
+        val (probedVideo, probedAudio) = CdnSpeedProbe.reorderForPlayback(
+            streamSet.currentVideo, streamSet.currentAudio,
+            preferredMirrorHost = mirrorConfig,
+            authReferer = MediaHosts.refererFor(rawVideoUrl),
+        )
+        val probedStreamSet = if (probedVideo != streamSet.currentVideo || probedAudio != streamSet.currentAudio) {
+            streamSet.copy(
+                currentVideo = probedVideo ?: streamSet.currentVideo,
+                currentAudio = probedAudio ?: streamSet.currentAudio,
+            )
+        } else streamSet
+        lastProbedRawVideoUrl = rawVideoUrl
+        lastProbedRawAudioUrl = rawAudioUrl
+        lastProbedMirrorConfig = mirrorConfig
+        lastProbedStreamSet = probedStreamSet
+        activeVideoUrl = probedStreamSet.currentVideo.url
+        return probedStreamSet
+    }
+
+    private fun clearProbedStreamCache() {
+        lastProbedRawVideoUrl = null
+        lastProbedRawAudioUrl = null
+        lastProbedMirrorConfig = null
+        lastProbedStreamSet = null
+    }
+
+    /**
      * Starts session manager (control executor thread only).
      */
     private fun startStreams(streamSet: ActiveStreams, offsetNanos: Long) {
@@ -997,6 +1109,7 @@ class MediaPlayer(
             state.set(PlaybackState.PAUSED)
             // Keep the offset for the upcoming resume so it doesn't restart at 0.
             primedStartPositionNanos.set(offsetNanos)
+            primedStartCapturedAtNanos.set(0L)
             return
         }
         endedAtEnd.set(false)
@@ -1015,23 +1128,7 @@ class MediaPlayer(
         // A full restart decodes at the current texture's dimensions, so any staged quality handoff
         // (which expects new dimensions) would never match and must be dropped to avoid a frozen frame.
         host.cancelQualityHandoff()
-        // CDN speed probe: test all candidate CDN hosts and reorder streams so the fastest
-        // edge is used first, reducing the chance of stall-driven failover during playback.
-        // Bandwidth measurement (256 KB Range) is used for Bilibili mirror URLs; the fallback
-        // TTFB latency probe runs for other platforms.  Credits: based on PiliPlus's CDN
-        // mirror-selection and speed-test approach.
-        val (probedVideo, probedAudio) = CdnSpeedProbe.reorderForPlayback(
-            streamSet.currentVideo, streamSet.currentAudio,
-            preferredMirrorHost = env.config.bilibiliCdnMirror,
-            authReferer = MediaHosts.refererFor(streamSet.currentVideo?.url ?: ""),
-        )
-        val probedStreamSet = if (probedVideo != streamSet.currentVideo || probedAudio != streamSet.currentAudio) {
-            streamSet.copy(
-                currentVideo = probedVideo ?: streamSet.currentVideo,
-                currentAudio = probedAudio ?: streamSet.currentAudio,
-            )
-        } else streamSet
-        activeVideoUrl = probedStreamSet.currentVideo.url
+        val probedStreamSet = probeStreamsForPlayback(streamSet)
 
         // 探测 FFmpeg 管线是否可用（Android 走 MediaCodec 桥，桌面走软/硬解链）
         FfmpegCodecScheduler.probeAndSet()
@@ -1041,6 +1138,7 @@ class MediaPlayer(
                 offsetNanos,
                 lastQuality,
             )
+            if (terminated.get()) return
             if (!started) {
                 logger.error("$debugLabel Media session did not start.")
                 state.set(PlaybackState.ERROR)
@@ -1091,7 +1189,8 @@ class MediaPlayer(
      */
     private fun attachLiveToReplay(streamSet: ActiveStreams, liveOffsetNanos: Long): Boolean {
         env.renderExecutor.execute { host.beginQualityHandoff() }
-        if (!sessionManager.attachLiveAfterReplay(streamSet, liveOffsetNanos, lastQuality)) {
+        val probedSs = probeStreamsForPlayback(streamSet)
+        if (!sessionManager.attachLiveAfterReplay(probedSs, liveOffsetNanos, lastQuality)) {
             env.renderExecutor.execute { host.cancelQualityHandoff() }
             return false
         }
@@ -1108,7 +1207,7 @@ class MediaPlayer(
         offsetNanos: Long,
     ) {
         if (terminated.get()) return
-        sessionManager.beginQualitySwitch(streamSet, offsetNanos, lastQuality)
+        sessionManager.beginQualitySwitch(probeStreamsForPlayback(streamSet), offsetNanos, lastQuality)
     }
 
     /**
@@ -1239,7 +1338,8 @@ class MediaPlayer(
                     // software clock before doing that, otherwise every completed loop keeps the
                     // first session's origin and the position grows past the VOD duration.
                     clock.reset(0L)
-                    if (!sessionManager.beginSeek(ss, 0, lastQuality)) {
+                    val probedSs = probeStreamsForPlayback(ss)
+                    if (!sessionManager.beginSeek(probedSs, 0, lastQuality)) {
                         startStreams(ss, 0)
                     }
                     events.onSeek(0L)
@@ -1256,6 +1356,7 @@ class MediaPlayer(
     private fun scheduleRetry(invalidateCache: Boolean) {
         val delayMs = retryPolicy.nextDelay()
         logger.warn("$debugLabel ${if (invalidateCache) "Cache invalidated" else "Transient error"}. Retry ${retryPolicy.retries}/$MAX_FETCH_RETRIES in $delayMs ms.")
+        clearProbedStreamCache()
         if (invalidateCache) {
             env.cacheInvalidator.invalidate(youtubeUrl)
             forgetResolvedStreamUrls()
@@ -1344,6 +1445,7 @@ class MediaPlayer(
      * resources (PBOs), and nulls [streams].
      */
     private fun doStop() {
+        clearProbedStreamCache()
         sessionManager.clearFrame()
         stats.stop()
         stopSession()
@@ -1382,7 +1484,9 @@ class MediaPlayer(
             }
             sessionManager.isPlaying -> {
                 // In-place seek — for playing sessions.
-                if (!sessionManager.beginSeek(ss, target, lastQuality)) {
+                val probedSs = probeStreamsForPlayback(ss)
+                if (!sessionManager.beginSeek(probedSs, target, lastQuality)) {
+                    if (terminated.get()) return
                     logger.warn("$debugLabel Seek to ${target / 1_000_000} ms fell back to a full stream restart.")
                     startStreams(ss, target)
                 } else {
@@ -1480,12 +1584,12 @@ class MediaPlayer(
         refreshWarmAudioTracks()
         try {
             val offset = getCurrentTime()
-            if (!sessionManager.restartAudio(newSs, offset, lastQuality)) {
+            if (!sessionManager.restartAudio(probeStreamsForPlayback(newSs), offset, lastQuality)) {
                 // Keep the metadata and UI honest when the native audio channel could not
                 // be restarted (for example, before the first player was created), and try to
                 // restore the previous rendition after a partially applied native replacement.
                 streams = ss
-                sessionManager.restartAudio(ss, offset, lastQuality)
+                sessionManager.restartAudio(probeStreamsForPlayback(ss), offset, lastQuality)
             }
         } finally {
             audioTrackSwitching.set(false)
@@ -1548,9 +1652,9 @@ class MediaPlayer(
     }
 
     /** Submits [action] to the control executor if the player is not terminated. */
-    private fun safeExecute(action: () -> Unit) {
-        if (!terminated.get() && !controlExecutor.isShutdown)
-            runCatching { controlExecutor.submit(action) }
+    private fun safeExecute(action: () -> Unit): Boolean {
+        if (terminated.get() || controlExecutor.isShutdown) return false
+        return runCatching { controlExecutor.submit(action) }.isSuccess
     }
 
     /** True when the player is in a state where playback operations are valid. */

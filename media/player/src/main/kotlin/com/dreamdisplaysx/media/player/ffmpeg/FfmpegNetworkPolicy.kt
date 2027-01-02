@@ -132,6 +132,23 @@ internal object FfmpegNetworkPolicy {
     }
 
     /**
+     * HTTP/HTTPS 读流断线重连选项。
+     *
+     * 刻意不设置 `reconnect_on_network_error`：死节点在初次 `open()` 时应尽快失败并切换到备用 URL，
+     * 而不是卡在底层重连退避里；已建立的连接在中途被 CDN 断开时才由 `reconnect`/`reconnect_streamed` 续传。
+     */
+    fun reconnectOptionsFor(url: String): List<Pair<String, String>> =
+        when (url.trim().substringBefore("://", "").lowercase()) {
+            "http", "https" -> listOf(
+                "reconnect" to "1",
+                "reconnect_streamed" to "1",
+                "reconnect_delay_max" to "2",
+                "reconnect_max_retries" to "3",
+            )
+            else -> emptyList()
+        }
+
+    /**
      * 从 URL 的路径部分取出小写扩展名；没有扩展名返回空串。
      *
      * 只看路径，不看查询串：签名 URL 常把 `?sign=...` 附在末尾，而 CDN 也可能把扩展名

@@ -62,6 +62,11 @@ object CdnSpeedProbe {
         """^https?://(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)/upgcxcode""",
     )
 
+    /** Regex for Bilibili P2P MCDN resource URLs that frequently stall or fail to connect. */
+    private val MCDN_TF_REGEX = Regex(
+        """^https?://(?:(?:\d{1,3}\.){3}\d{1,3}|[^/]+\.mcdn\.bilivideo\.(?:com|cn|net))(?::\d{1,5})?/v\d/resource""",
+    )
+
     /**
      * Returns [MediaStream]s whose CDN candidates are reordered / rewritten to the fastest edge.
      *
@@ -127,8 +132,8 @@ object CdnSpeedProbe {
         }
 
         // Auto: separate Bilibili mirror URLs (host-replaceable) from regular URLs.
-        val mirrorUrls = candidateUrls.filter { MIRROR_REGEX.containsMatchIn(it) }
-        val regularUrls = candidateUrls.filter { !MIRROR_REGEX.containsMatchIn(it) }
+        val mirrorUrls = candidateUrls.filter { MIRROR_REGEX.containsMatchIn(it) || it.contains("/upgcxcode/") }
+        val regularUrls = candidateUrls.filter { !MIRROR_REGEX.containsMatchIn(it) && !it.contains("/upgcxcode/") }
 
         // Only Bilibili mirrors get bandwidth probing; everything else goes through the old TTFB path.
         if (mirrorUrls.isEmpty()) {
@@ -180,8 +185,61 @@ object CdnSpeedProbe {
     // ── Explicit mirror rewrite ─────────────────────────────────────────────
 
     /**
-     * Rewrites every Bilibili mirror URL in the candidate set to use [mirrorHost].
-     * Non-Bilibili URLs are left untouched.
+     * Promotes the best Bilibili URL to primary (rewritten to [mirrorHost]) while preserving
+     * genuinely diverse original CDN edges as backups instead of duplicating [mirrorHost].
+     */
+    internal fun rewriteStreamUrls(
+        primary: String,
+        backups: List<String>,
+        mirrorHost: String,
+    ): Pair<String, List<String>> {
+        val all = (listOf(primary) + backups).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (all.isEmpty()) return primary to backups
+
+        val isBilibiliRewritable = all.any {
+            MIRROR_REGEX.containsMatchIn(it) || it.contains("/upgcxcode/") || MCDN_TF_REGEX.containsMatchIn(it)
+        }
+        if (!isBilibiliRewritable) return primary to backups
+
+        fun isOsMcdn(url: String): Boolean =
+            runCatching { URI(url).query?.contains("os=mcdn") == true }.getOrDefault(false)
+
+        val tier0 = all.firstOrNull { MIRROR_REGEX.containsMatchIn(it) && !isOsMcdn(it) }
+        val tier1 = all.firstOrNull { it.contains("/upgcxcode/") }
+        val tier2 = all.firstOrNull { !MCDN_TF_REGEX.containsMatchIn(it) }
+        val tier3 = all.firstOrNull { MCDN_TF_REGEX.containsMatchIn(it) }
+
+        val bestPrimary = when {
+            tier0 != null -> replaceHost(tier0, mirrorHost)
+            tier1 != null -> replaceHost(tier1, mirrorHost)
+            tier2 != null -> tier2
+            tier3 != null -> "https://proxy-tf-all-ws.bilivideo.com?url=$tier3"
+            else -> primary
+        }
+
+        val orderedBackups = LinkedHashSet<String>()
+        for (url in all) {
+            if (!MCDN_TF_REGEX.containsMatchIn(url) && !isOsMcdn(url) && url != bestPrimary) {
+                orderedBackups.add(url)
+            }
+        }
+        for (url in all) {
+            if (url.contains("/upgcxcode/") && url != bestPrimary) {
+                orderedBackups.add(url)
+            }
+        }
+        for (url in all) {
+            if (MCDN_TF_REGEX.containsMatchIn(url) && url != bestPrimary) {
+                orderedBackups.add(url)
+            }
+        }
+
+        return bestPrimary to orderedBackups.toList()
+    }
+
+    /**
+     * Rewrites every Bilibili stream in the candidate set so its primary points at [mirrorHost]
+     * while keeping diverse original backup CDNs behind it. Non-Bilibili streams are untouched.
      */
     private fun rewriteToMirror(
         video: MediaStream?,
@@ -190,29 +248,22 @@ object CdnSpeedProbe {
         mirrorHost: String,
         authReferer: String?,
     ): Pair<MediaStream?, MediaStream?> {
-        // Build a mapping: original URL → rewritten URL.
-        val rewriteMap = candidateUrls.associateWith { url ->
-            if (MIRROR_REGEX.containsMatchIn(url)) {
-                replaceHost(url, mirrorHost)
-            } else url
-        }
-        if (rewriteMap.isEmpty()) return video to audio
+        if (candidateUrls.isEmpty()) return video to audio
 
-        val changed = rewriteMap.any { (orig, new) -> orig != new }
-
+        var changedUrls = 0
         fun rewriteStream(s: MediaStream): MediaStream {
-            val newUrl = rewriteMap[s.url] ?: s.url
-            val newBackups = s.backupUrls.map { rewriteMap[it] ?: it }
+            val (newUrl, newBackups) = rewriteStreamUrls(s.url, s.backupUrls, mirrorHost)
             if (newUrl == s.url && newBackups == s.backupUrls) return s
+            if (newUrl != s.url) changedUrls++
+            changedUrls += newBackups.count { it !in s.backupUrls }
             return s.copy(url = newUrl, backupUrls = newBackups)
         }
 
         val newVideo = video?.let { rewriteStream(it) }
         val newAudio = audio?.let { rewriteStream(it) }
-        if (!changed) return video to audio
-
-        logger.info("CDN rewritten to mirror '{}' ({} URLs).", mirrorHost, rewriteMap.size)
         if (newVideo == video && newAudio == audio) return video to audio
+
+        logger.info("CDN rewritten to mirror '{}' ({} URL(s) updated).", mirrorHost, changedUrls)
         return newVideo to newAudio
     }
 

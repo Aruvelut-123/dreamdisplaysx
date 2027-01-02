@@ -67,4 +67,62 @@ class MediaPlayerResumeOffsetTest {
         assertFalse(MediaPlayer.isStaleTailPosition(123L, 0L))
         assertFalse(MediaPlayer.isStaleTailPosition(123L, -1L))
     }
+
+    @Test
+    fun `projectPrimedOffset projects advancing offset forward`() {
+        assertEquals(
+            12 * second,
+            MediaPlayer.projectPrimedOffset(
+                baseNanos = 10 * second,
+                capturedAtNanos = 100 * second,
+                nowNanos = 102 * second,
+                durationNanos = 60 * second,
+            ),
+        )
+    }
+
+    @Test
+    fun `projectPrimedOffset keeps static offset unchanged`() {
+        assertEquals(
+            10 * second,
+            MediaPlayer.projectPrimedOffset(
+                baseNanos = 10 * second,
+                capturedAtNanos = 0L,
+                nowNanos = 105 * second,
+                durationNanos = 60 * second,
+            ),
+        )
+    }
+
+    @Test
+    fun `projectPrimedOffset clamps below tail guard and ignores negative clock delta`() {
+        val duration = 10 * second
+        assertEquals(
+            duration - 500_000_000L,
+            MediaPlayer.projectPrimedOffset(
+                baseNanos = 9 * second,
+                capturedAtNanos = 100 * second,
+                nowNanos = 110 * second,
+                durationNanos = duration,
+            ),
+        )
+        assertEquals(
+            10 * second,
+            MediaPlayer.projectPrimedOffset(
+                baseNanos = 10 * second,
+                capturedAtNanos = 200 * second,
+                nowNanos = 195 * second,
+                durationNanos = 0L,
+            ),
+        )
+        assertEquals(
+            -1L,
+            MediaPlayer.projectPrimedOffset(
+                baseNanos = -1L,
+                capturedAtNanos = 100 * second,
+                nowNanos = 105 * second,
+                durationNanos = 60 * second,
+            ),
+        )
+    }
 }

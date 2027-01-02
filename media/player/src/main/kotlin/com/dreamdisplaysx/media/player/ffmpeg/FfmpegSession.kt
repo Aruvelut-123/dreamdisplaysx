@@ -3,6 +3,7 @@ package com.dreamdisplaysx.media.player.ffmpeg
 import com.dreamdisplaysx.api.media.model.FramePixelFormat
 import com.dreamdisplaysx.api.media.player.FrameUploaderFactory
 import com.dreamdisplaysx.api.media.player.GpuTextureRef
+import com.dreamdisplaysx.api.media.stream.model.MediaStream
 import com.dreamdisplaysx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplaysx.media.player.managers.WarmTrack
 import com.dreamdisplaysx.media.player.pipeline.FrameSurface
@@ -336,6 +337,14 @@ internal class FfmpegSession(
     @Volatile
     private var firstFrameFired = false
 
+    /** Stream-PTS-to-clock alignment offset for live playback. */
+    @Volatile
+    private var ptsClockOffsetNanos: Long = 0L
+
+    /** Stream-PTS-to-clock alignment offset for the incoming quality-switch channel. */
+    @Volatile
+    private var incomingPtsClockOffsetNanos: Long = 0L
+
     /**
      * 起播 seek 的目标时刻（微秒）。早于它的帧全部丢弃。
      *
@@ -451,6 +460,7 @@ internal class FfmpegSession(
         val warmExpectedW: Int
         val warmExpectedH: Int
         val warmDiscardFloor: Long
+        val warmPtsOffset: Long
         val warmMeta: VideoSnapshotMeta?
         val epoch: Long
 
@@ -467,6 +477,7 @@ internal class FfmpegSession(
             warmExpectedW = incomingExpectedW
             warmExpectedH = incomingExpectedH
             warmDiscardFloor = incomingDiscardBeforeMicros
+            warmPtsOffset = incomingPtsClockOffsetNanos
             warmMeta = incomingSnapshotMeta
             epoch = sessionEpoch.get()
 
@@ -482,6 +493,7 @@ internal class FfmpegSession(
             incomingExpectedW = 0
             incomingExpectedH = 0
             incomingDiscardBeforeMicros = Long.MIN_VALUE
+            incomingPtsClockOffsetNanos = 0L
             incomingSnapshotMeta = null
         }
 
@@ -520,6 +532,7 @@ internal class FfmpegSession(
             newW = expectedW
             newH = expectedH
             discardBeforeMicros = warmDiscardFloor
+            ptsClockOffsetNanos = warmPtsOffset
 
             solver = warmSolver
             demuxer = warmDemuxer
@@ -583,34 +596,19 @@ internal class FfmpegSession(
             bridgeEdgeNanos = Long.MAX_VALUE
             replayRing.clear()
             pcmRing.clear()
+            ptsClockOffsetNanos = 0L
             firstFrameFired = false
             resetFirstFrameLatch()
             clock.reset(offsetNanos)
         }
 
-        val url = streamSet.currentVideo.url
-        if (url.isBlank()) {
-            logger.warn("{} start: blank video url", debugLabel)
-            stopped.set(true)
-            return false
-        }
-        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(url) }
-            .getOrElse { error ->
-                logger.warn("{} start: unsafe url {}: {}", debugLabel, url, error.message)
-                stopped.set(true)
-                return false
-            }
-
-        val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
-        val opened = trackOpening(dm) { dm.open() }
-        if (!opened) {
-            logger.warn("{} demuxer open failed: {}", debugLabel, dm.lastError)
-            dm.close()
-            stopped.set(true)
-            return false
-        }
-        if (stopped.get() || released.get() || sessionEpoch.get() != startEpoch) {
-            dm.close()
+        val dm = openDemuxerWithBackups(
+            stream = streamSet.currentVideo,
+            audioOnly = false,
+            isAborted = { stopped.get() || released.get() || sessionEpoch.get() != startEpoch },
+            label = "video demuxer",
+        ) ?: run {
+            if (sessionEpoch.get() == startEpoch) stopped.set(true)
             return false
         }
 
@@ -765,6 +763,76 @@ internal class FfmpegSession(
     }
 
     /**
+     * Tries [stream]'s primary URL followed by its distinct [MediaStream.backupUrls].
+     *
+     * Aborted attempts return `null` silently without logging transport errors or trying backups.
+     */
+    private fun openDemuxerWithBackups(
+        stream: MediaStream,
+        audioOnly: Boolean,
+        isAborted: () -> Boolean,
+        label: String,
+    ): FfmpegDemuxer? {
+        val candidates = (listOf(stream.url) + stream.backupUrls)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (candidates.isEmpty()) {
+            logger.warn("{} {}: blank url", debugLabel, label)
+            return null
+        }
+        for ((index, rawUrl) in candidates.withIndex()) {
+            if (isAborted()) return null
+            val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(rawUrl) }.getOrElse { error ->
+                logger.warn("{} {}: unsafe url {}: {}", debugLabel, label, rawUrl, error.message)
+                continue
+            }
+            val dm = FfmpegDemuxer(
+                safeUrl,
+                referer = refererFor(safeUrl),
+                userAgent = USER_AGENT,
+                audioOnly = audioOnly,
+            )
+            val opened = trackOpening(dm) { dm.open() }
+            if (!opened) {
+                val err = dm.lastError
+                val wasAborted = dm.isAborted || isAborted()
+                dm.close()
+                if (wasAborted) return null
+                logger.warn(
+                    "{} {} open failed ({}/{}): {}",
+                    debugLabel, label, index + 1, candidates.size, err,
+                )
+                continue
+            }
+            if (isAborted()) {
+                dm.close()
+                return null
+            }
+            if (audioOnly && dm.audioStreamIndex < 0) {
+                logger.warn("{} {} candidate {}/{} has no audio stream", debugLabel, label, index + 1, candidates.size)
+                dm.close()
+                continue
+            }
+            if (index > 0) {
+                logger.info("{} {} opened backup candidate {}/{}", debugLabel, label, index + 1, candidates.size)
+            }
+            return dm
+        }
+        return null
+    }
+
+    /**
+     * Hands the master clock smoothly from a finished/failed [FfmpegAudioOutput] back to
+     * [PlaybackClock] so video pacing never stalls on a frozen `playedBytes` counter.
+     */
+    private fun handOffAudioClock(out: FfmpegAudioOutput) {
+        val pos = out.positionNanos()
+        clock.rebaseTo(pos)
+        out.abort()
+    }
+
+    /**
      * 选出本次起播的音频输入。
      *
      * 三种情况，按顺序判断：
@@ -787,42 +855,22 @@ internal class FfmpegSession(
                 videoDemuxer.audioStreamIndex >= 0,
             )) return videoDemuxer to false
 
-        // 走到这里说明策略已判定「需要独立音频输入」，音频 URL 一定非空且不同于视频 URL。
-        val audioUrl = streamSet.currentAudio.url
-        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(audioUrl) }.getOrElse {
-            logger.warn("{} audio url rejected by host guard: {}", debugLabel, it.message)
-            return videoDemuxer to false
-        }
-
-        val adm = FfmpegDemuxer(
-            safeUrl,
-            referer = refererFor(safeUrl),
-            userAgent = USER_AGENT,
+        val adm = openDemuxerWithBackups(
+            stream = streamSet.currentAudio,
             audioOnly = true,
-        )
-        val opened = trackOpening(adm) { adm.open() }
-        if (!opened) {
-            logger.warn("{} audio demuxer open failed: {}", debugLabel, adm.lastError)
-            adm.close()
-            return videoDemuxer to false
-        }
-        if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
-            adm.close()
-            return videoDemuxer to false
-        }
-        if (adm.audioStreamIndex < 0) {
-            logger.warn("{} audio url has no audio stream; playing silently", debugLabel)
-            adm.close()
-            return videoDemuxer to false
-        }
+            isAborted = { stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch },
+            label = "audio demuxer",
+        ) ?: return videoDemuxer to false
         // 音频独立输入必须自己定位到播放位置，否则换轨后声音从 0 秒开始而画面在中段。
         if (offsetNanos > 0L) {
             val targetMicros = offsetNanos / 1_000L
             if (!trackOpening(adm) { adm.seekTo(targetMicros) }) {
-                logger.warn(
-                    "{} audio seek to {}ns failed ({}); audio will start from the top",
-                    debugLabel, offsetNanos, adm.lastError,
-                )
+                if (!adm.isAborted && !stopped.get() && !released.get() && sessionEpoch.get() == expectedEpoch) {
+                    logger.warn(
+                        "{} audio seek to {}ns failed ({}); audio will start from the top",
+                        debugLabel, offsetNanos, adm.lastError,
+                    )
+                }
             }
         }
         if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
@@ -949,6 +997,9 @@ internal class FfmpegSession(
                 audioDecodeLoop(lease, dm, decoder, out)
             } catch (t: Throwable) {
                 logger.error("{} audio thread threw {}: {}", debugLabel, t::class.simpleName, t.message)
+                if (!lease.isStopRequested && !stopped.get() && !released.get()) {
+                    handOffAudioClock(out)
+                }
             } finally {
                 lease.onWorkerExit()
             }
@@ -1001,16 +1052,23 @@ internal class FfmpegSession(
                 FfmpegDemuxer.Result.EOF -> {
                     if (!lease.isStopRequested && !stopped.get() && !released.get()) {
                         drainAudioWith(decoder, out)
+                        handOffAudioClock(out)
                     }
                     return
                 }
                 FfmpegDemuxer.Result.ERROR -> {
                     if (!lease.isStopRequested && !stopped.get() && !released.get()) {
                         logger.warn("{} audio demux error: {}", debugLabel, dm.lastError)
+                        handOffAudioClock(out)
                     }
                     return
                 }
-                FfmpegDemuxer.Result.NOT_OPEN -> return
+                FfmpegDemuxer.Result.NOT_OPEN -> {
+                    if (!lease.isStopRequested && !stopped.get() && !released.get()) {
+                        handOffAudioClock(out)
+                    }
+                    return
+                }
                 else -> continue // PACKET_READY/SKIP 不会出现在纯音频输入里
             }
         }
@@ -1497,6 +1555,32 @@ internal class FfmpegSession(
             discardBeforeMicros = Long.MIN_VALUE
         }
 
+        val rawPtsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
+            FrameSurface.SHOW_NOW
+        } else {
+            ptsMicros * 1_000L
+        }
+        if (!firstFrameFired && rawPtsNanos != FrameSurface.SHOW_NOW) {
+            ptsClockOffsetNanos = FfmpegVideoPacer.initialPtsOffset(rawPtsNanos, currentPacingNanos())
+        }
+        val ptsNanos = if (rawPtsNanos == FrameSurface.SHOW_NOW) {
+            FrameSurface.SHOW_NOW
+        } else {
+            rawPtsNanos - ptsClockOffsetNanos
+        }
+        if (firstFrameFired && ptsNanos != FrameSurface.SHOW_NOW) {
+            val present = FfmpegVideoPacer.awaitFrameSlot(
+                alignedPtsNanos = ptsNanos,
+                clockNanos = ::currentPacingNanos,
+                isAborted = { lease.isStopRequested || stopped.get() || released.get() },
+                shouldYieldForAudio = {
+                    audioDemuxer == null &&
+                        audioOutput?.let { it.isActive && it.bufferedNanos() < FfmpegVideoPacer.MUXED_AUDIO_FLOOR_NS } == true
+                },
+            )
+            if (!present) return
+        }
+
         val src = sv.outputBgra() ?: return
         val srcW = sv.frameWidth
         val srcH = sv.frameHeight
@@ -1528,11 +1612,6 @@ internal class FfmpegSession(
         previewFrameSink?.let { runCatching { it(spare, ew, eh, FramePixelFormat.BGRA32) } }
         ambientLightSink?.let { runCatching { it(spare, ew, eh, FramePixelFormat.BGRA32) } }
 
-        val ptsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
-            FrameSurface.SHOW_NOW
-        } else {
-            ptsMicros * 1_000L
-        }
         surface.present(spare, ptsNanos)
         lastFrame.set(System.nanoTime())
 
@@ -1842,27 +1921,12 @@ internal class FfmpegSession(
      * [hasIncoming] 为 false 得知「这次切换没成」。
      */
     private fun startIncoming(streamSet: ActiveStreams, offsetNanos: Long, lastQuality: Int) {
-        val url = streamSet.currentVideo.url
-        if (url.isBlank()) {
-            logger.warn("{} incoming: blank video url, keeping live", debugLabel)
-            return
-        }
-        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(url) }.getOrElse { error ->
-            logger.warn("{} incoming: unsafe url {}: {}", debugLabel, url, error.message)
-            return
-        }
-
-        val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
-        val opened = trackOpening(dm) { dm.open() }
-        if (!opened) {
-            logger.warn("{} incoming: demuxer open failed: {}", debugLabel, dm.lastError)
-            dm.close()
-            return
-        }
-        if (released.get() || stopped.get()) {
-            dm.close()
-            return
-        }
+        val dm = openDemuxerWithBackups(
+            stream = streamSet.currentVideo,
+            audioOnly = false,
+            isAborted = { released.get() || stopped.get() },
+            label = "incoming demuxer",
+        ) ?: return
         val codec = FfmpegCodec.fromName(FfmpegDemuxer.codecName(dm.videoCodecId))
         val selection = FfmpegCodecScheduler.selectBackend(
             codec, useHwAccel, noHardwareAccel = MediaDiagnostics.noHardwareAccel,
@@ -1944,6 +2008,7 @@ internal class FfmpegSession(
                 incomingExpectedW = 0
                 incomingExpectedH = 0
                 incomingDiscardBeforeMicros = discardFloor
+                incomingPtsClockOffsetNanos = 0L
                 incomingHasFrame = false
                 incomingAborted.set(false)
                 incomingSurface.clear()
@@ -2045,6 +2110,28 @@ internal class FfmpegSession(
             incomingDiscardBeforeMicros = Long.MIN_VALUE
         }
 
+        val rawPtsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
+            FrameSurface.SHOW_NOW
+        } else {
+            ptsMicros * 1_000L
+        }
+        if (!incomingHasFrame && rawPtsNanos != FrameSurface.SHOW_NOW) {
+            incomingPtsClockOffsetNanos = FfmpegVideoPacer.initialPtsOffset(rawPtsNanos, currentPacingNanos())
+        }
+        val ptsNanos = if (rawPtsNanos == FrameSurface.SHOW_NOW) {
+            FrameSurface.SHOW_NOW
+        } else {
+            rawPtsNanos - incomingPtsClockOffsetNanos
+        }
+        if (incomingHasFrame && ptsNanos != FrameSurface.SHOW_NOW) {
+            val present = FfmpegVideoPacer.awaitFrameSlot(
+                alignedPtsNanos = ptsNanos,
+                clockNanos = ::currentPacingNanos,
+                isAborted = { lease.isStopRequested || incomingAborted.get() || released.get() },
+            )
+            if (!present) return
+        }
+
         val src = sv.outputBgra() ?: return
         val srcW = sv.frameWidth
         val srcH = sv.frameHeight
@@ -2070,11 +2157,6 @@ internal class FfmpegSession(
 
         if (lease.isStopRequested || incomingAborted.get() || released.get()) return
 
-        val ptsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
-            FrameSurface.SHOW_NOW
-        } else {
-            ptsMicros * 1_000L
-        }
         incomingSurface.present(spare, ptsNanos)
         if (!incomingHasFrame) {
             incomingHasFrame = true
@@ -2103,6 +2185,7 @@ internal class FfmpegSession(
             incomingExpectedW = 0
             incomingExpectedH = 0
             incomingDiscardBeforeMicros = Long.MIN_VALUE
+            incomingPtsClockOffsetNanos = 0L
             incomingHasFrame = false
         }
         prevLease?.let {
@@ -2174,37 +2257,19 @@ internal class FfmpegSession(
             return audioOutput != null
         }
 
-        // 独立音频 URL：先开新输入，成功了再拆旧的——倒过来会在新轨打不开时留下静音。
-        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(audioUrl) }.getOrElse {
-            logger.warn("{} restartAudio: unsafe audio url: {}", debugLabel, it.message)
-            return false
-        }
-        val adm = FfmpegDemuxer(
-            safeUrl,
-            referer = refererFor(safeUrl),
-            userAgent = USER_AGENT,
+        val adm = openDemuxerWithBackups(
+            stream = streamSet.currentAudio,
             audioOnly = true,
-        )
-        val opened = trackOpening(adm) { adm.open() }
-        if (!opened) {
-            logger.warn("{} restartAudio: audio demuxer open failed: {}", debugLabel, adm.lastError)
-            adm.close()
-            return false
-        }
-        if (released.get() || stopped.get() || sessionEpoch.get() != expectedEpoch) {
-            adm.close()
-            return false
-        }
-        if (adm.audioStreamIndex < 0) {
-            logger.warn("{} restartAudio: audio url has no audio stream", debugLabel)
-            adm.close()
-            return false
-        }
+            isAborted = { released.get() || stopped.get() || sessionEpoch.get() != expectedEpoch },
+            label = "restartAudio demuxer",
+        ) ?: return false
         if (offsetNanos > 0L && !trackOpening(adm) { adm.seekTo(offsetNanos / 1_000L) }) {
-            logger.warn(
-                "{} restartAudio: audio seek to {}ns failed ({}); starting from the top",
-                debugLabel, offsetNanos, adm.lastError,
-            )
+            if (!adm.isAborted && !released.get() && !stopped.get() && sessionEpoch.get() == expectedEpoch) {
+                logger.warn(
+                    "{} restartAudio: audio seek to {}ns failed ({}); starting from the top",
+                    debugLabel, offsetNanos, adm.lastError,
+                )
+            }
         }
         if (released.get() || stopped.get() || sessionEpoch.get() != expectedEpoch) {
             adm.close()
@@ -2382,6 +2447,7 @@ internal class FfmpegSession(
             parked.set(false)
             parkedPosition = -1L
             discardBeforeMicros = Long.MIN_VALUE
+            ptsClockOffsetNanos = 0L
             firstFrameFired = false
             resetFirstFrameLatch()
             clock.reset(resume)
@@ -2430,23 +2496,12 @@ internal class FfmpegSession(
             // 没有在回放：退回普通起播。
             return start(streamSet, liveOffsetNanos, lastQuality)
         }
-        val videoUrl = streamSet.currentVideo.url
-        if (videoUrl.isBlank()) return false
-        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(videoUrl) }.getOrElse {
-            logger.warn("{} bridge: unsafe video url: {}", debugLabel, it.message)
-            return false
-        }
-        val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
-        val opened = trackOpening(dm) { dm.open() }
-        if (!opened) {
-            logger.warn("{} bridge: live demuxer open failed: {}", debugLabel, dm.lastError)
-            dm.close()
-            return false
-        }
-        if (released.get()) {
-            dm.close()
-            return false
-        }
+        val dm = openDemuxerWithBackups(
+            stream = streamSet.currentVideo,
+            audioOnly = false,
+            isAborted = { released.get() },
+            label = "bridge demuxer",
+        ) ?: return false
         val codec = FfmpegCodec.fromName(FfmpegDemuxer.codecName(dm.videoCodecId))
         val selection = FfmpegCodecScheduler.selectBackend(
             codec, useHwAccel, noHardwareAccel = MediaDiagnostics.noHardwareAccel,
@@ -2485,6 +2540,9 @@ internal class FfmpegSession(
             attachEpoch = sessionEpoch.incrementAndGet()
             stopped.set(false)
             parked.set(false)
+            ptsClockOffsetNanos = 0L
+            firstFrameFired = false
+            clock.rebaseTo(liveOffsetNanos)
         }
 
         if (liveOffsetNanos > 0L) {

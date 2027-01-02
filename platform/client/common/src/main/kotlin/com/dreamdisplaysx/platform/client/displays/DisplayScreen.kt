@@ -820,8 +820,8 @@ class DisplayScreen(
     }
 
     /** Primes the player to begin at [positionNanos] so the first frame lands on the synced position. */
-    internal fun primeTimelineStart(positionNanos: Long) {
-        mediaPlayer?.primeStartPosition(positionNanos.coerceAtLeast(0L))
+    internal fun primeTimelineStart(positionNanos: Long, advancing: Boolean = false) {
+        mediaPlayer?.primeStartPosition(positionNanos.coerceAtLeast(0L), advancing)
     }
 
     /** Drops the rendered frame so the screen re-fades in after a timeline-driven seek. */
@@ -1015,6 +1015,12 @@ class DisplayScreen(
 
     /** True if the media player's playback clock is currently advancing. */
     internal fun isClockRunning(): Boolean = mediaPlayer?.isClockRunning() == true
+
+    /** True while a seek task is currently queued or running on the media player. */
+    internal fun isMediaSeeking(): Boolean = mediaPlayer?.isSeeking() == true
+
+    /** Monotonic timestamp when the most recent seek task finished (0 = none). */
+    internal fun lastMediaSeekCompletedNanos(): Long = mediaPlayer?.lastSeekCompletedNanos() ?: 0L
 
     /** The current media/player generation, used by the sync controller to detect stale video swaps. */
     internal val mediaGeneration: Long get() = media.generationNow

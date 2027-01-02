@@ -194,11 +194,15 @@ internal class FfmpegDemuxer(
             for ((key, value) in FfmpegNetworkPolicy.ioOptionsFor(url)) {
                 avutil.av_dict_set(opts, key, value, 0)
             }
+            // HTTP/HTTPS 中途断线自动续传（不设 reconnect_on_network_error，保证死节点快速切换备用 URL）。
+            for ((key, value) in FfmpegNetworkPolicy.reconnectOptionsFor(url)) {
+                avutil.av_dict_set(opts, key, value, 0)
+            }
 
             val orc = avformat.avformat_open_input(ctx, url, null, opts)
             avutil.av_dict_free(opts)
             if (orc < 0) {
-                lastError = "avformat_open_input failed: ${ffErr(orc)}"
+                lastError = if (aborted.get()) "aborted" else "avformat_open_input failed: ${ffErr(orc)}"
                 if (!ctx.isNull) avformat.avformat_close_input(ctx)
                 releaseAbortToken()
                 return false
@@ -206,7 +210,7 @@ internal class FfmpegDemuxer(
 
             val irc = avformat.avformat_find_stream_info(ctx, null as AVDictionary?)
             if (irc < 0) {
-                lastError = "avformat_find_stream_info failed: ${ffErr(irc)}"
+                lastError = if (aborted.get()) "aborted" else "avformat_find_stream_info failed: ${ffErr(irc)}"
                 avformat.avformat_close_input(ctx)
                 releaseAbortToken()
                 return false
@@ -464,8 +468,8 @@ internal class FfmpegDemuxer(
                 ctx, streamIdx, target, avformat.AVSEEK_FLAG_BACKWARD,
             )
             if (rc < 0) {
-                lastError = "av_seek_frame failed: ${ffErr(rc)}"
-                logger.warn("seekTo($timeMicros) failed: $lastError")
+                lastError = if (aborted.get()) "aborted" else "av_seek_frame failed: ${ffErr(rc)}"
+                if (!aborted.get()) logger.warn("seekTo($timeMicros) failed: $lastError")
                 return false
             }
             // 丢掉 seek 之后流内部的遗留状态（未读完的包等）。

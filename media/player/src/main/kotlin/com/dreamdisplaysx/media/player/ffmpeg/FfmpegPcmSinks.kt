@@ -36,13 +36,14 @@ internal object FfmpegPcmSinks {
      */
     fun create(debugLabel: String): FfmpegPcmSink? =
         if (OsInfo.isAndroid) {
-            // Android now has an AudioTrack-backed sink. Naming it here is NOT the
-            // same hazard as naming a `android.media.*` type: FfmpegAndroidPcmSink
-            // touches Android only through Class.forName/reflection, so its own
-            // linking never resolves an android class. Safe on a Pojav game JVM
-            // (where `android.media.AudioTrack` does not exist at all: open() then
-            // returns false and the display simply plays without sound).
-            FfmpegAndroidPcmSink(debugLabel)
+            if (FfmpegAndroidPcmSink.isAvailable()) {
+                // Android framework runtime exposes AudioTrack directly via reflection.
+                FfmpegAndroidPcmSink(debugLabel)
+            } else {
+                // Isolated desktop OpenJDK launchers (Zalith / Pojav / FCL) lack android.media.AudioTrack,
+                // so route PCM through Minecraft's already-initialized OpenAL Soft (OpenSL ES) context.
+                FfmpegOpenAlPcmSink(debugLabel)
+            }
         } else {
             // Desktop only. Naming this type inside the branch is safe because
             // the JVM links it lazily, at first use, and this line is only

@@ -49,14 +49,14 @@ internal class FfmpegAndroidPcmSink(
 
     private val logger = DreamLog.of("FfmpegAndroidAudio")
 
-    private companion object {
+    companion object {
         /** 44.1 kHz 立体声 S16，与 [FfmpegAudioDecoder.TARGET_RATE] 一致。 */
-        const val SAMPLE_RATE = FfmpegAudioDecoder.TARGET_RATE
-        const val CHANNELS = FfmpegAudioDecoder.TARGET_CHANNELS
-        const val BYTES_PER_FRAME = CHANNELS * 2
+        private const val SAMPLE_RATE = FfmpegAudioDecoder.TARGET_RATE
+        private const val CHANNELS = FfmpegAudioDecoder.TARGET_CHANNELS
+        private const val BYTES_PER_FRAME = CHANNELS * 2
 
         /** 单次写入失败（环满）后的轮询间隔。 */
-        const val WRITE_POLL_MS = 2L
+        private const val WRITE_POLL_MS = 2L
 
         /**
          * 一次 [write] 里因环满而反复等待的总时长上限。
@@ -64,10 +64,13 @@ internal class FfmpegAndroidPcmSink(
          * 与桌面 sink 同一个理由：解码线程与视频共用一条线程，设备真的停摆时在这里
          * 无限等下去会把画面一起拖死。一秒远超任何正常反压。
          */
-        const val WRITE_STALL_GIVE_UP_NS = 1_000_000_000L
+        private const val WRITE_STALL_GIVE_UP_NS = 1_000_000_000L
 
         /** 反射查找结果缓存：`Class.forName` 每次调用都有可观开销，而这里每秒都在用。 */
         private val trackClass: Class<*>? by lazy { runCatching { Class.forName("android.media.AudioTrack") }.getOrNull() }
+
+        /** True when `android.media.AudioTrack` is present on this JVM's classpath. */
+        fun isAvailable(): Boolean = trackClass != null
     }
 
     /** 反射到的方法，首次 [open] 时解析并缓存。 */
