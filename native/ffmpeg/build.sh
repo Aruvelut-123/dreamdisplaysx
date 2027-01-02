@@ -216,6 +216,9 @@ EOF
     CONFIGURE_FLAGS+=(
       --target-os=darwin
       --arch="$TARGET_ARCH"
+      # Never query Homebrew pkg-config on macOS runners (especially when
+      # cross-compiling arm64 on macos-15-intel where Homebrew only ships x86_64).
+      --pkg-config=false
       --enable-videotoolbox
       --enable-audiotoolbox
       # Use the system Secure Transport; do not link Homebrew's libX11/libxcb/
@@ -230,6 +233,7 @@ EOF
       --disable-bzlib
       --disable-sdl2
       --extra-cflags="$MACOS_EXTRA_CFLAGS"
+      --extra-objcflags="$MACOS_EXTRA_CFLAGS"
       --extra-ldflags="$MACOS_EXTRA_LDFLAGS"
     )
     ;;
@@ -701,7 +705,14 @@ else
       cat "$WORK/avformat.otool" >&2
       exit 1
     fi
-    echo "  ✓ macOS dylib install names clean"
+    EXPECTED_MAC_ARCH="x86_64"
+    [[ "$PLATFORM" == "macos-aarch64" ]] && EXPECTED_MAC_ARCH="arm64"
+    ACTUAL_MAC_ARCH="$(lipo -archs "$AVFORMAT_LIB")"
+    if [[ "$ACTUAL_MAC_ARCH" != "$EXPECTED_MAC_ARCH" ]]; then
+      echo "ERROR: expected Mach-O arch '$EXPECTED_MAC_ARCH' in $AVFORMAT_LIB, got '$ACTUAL_MAC_ARCH'" >&2
+      exit 1
+    fi
+    echo "  ✓ macOS dylib install names clean ($ACTUAL_MAC_ARCH)"
   elif [[ "$PLATFORM" == linux-* ]] && command -v readelf >/dev/null 2>&1; then
     for so in *.so*; do
       READELF_OUT="$WORK/readelf.out"
