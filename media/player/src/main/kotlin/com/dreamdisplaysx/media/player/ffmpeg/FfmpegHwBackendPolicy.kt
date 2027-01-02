@@ -292,7 +292,10 @@ internal object FfmpegHwBackendPolicy {
             Platform.LINUX -> listOf(
                 "cuvid",
                 "vaapi",      // x86_64 有，arm64 未注册，运行期自动跳过
-                "v4l2m2m",    // 树莓派 / 部分 ARM SoC
+                // 不自动探测 v4l2m2m：它会扫描 /dev/video*，在桌面 Linux 加载了
+                // v4l2loopback（OBS 虚拟摄像头等）时会误打开 loopback 设备并往里
+                // 写入 H.264 视频流；树莓派等嵌入式 SoC 可通过
+                // -Ddreamdisplaysx.hwDecode=h264_v4l2m2m 显式启用。
             )
         }
         return suffixes.map { "${softwareDecoder}_$it" }
@@ -304,7 +307,7 @@ internal object FfmpegHwBackendPolicy {
      * - Android 且有 mediacodec 包装器：`[<codec>_mediacodec, <codec>]`
      * - Windows → `[h264_cuvid, h264_qsv, h264_d3d11va, h264_dxva2, h264_mf, h264]`
      * - macOS → `[h264_videotoolbox, h264]`
-     * - Linux → `[h264_cuvid, h264_vaapi, h264_v4l2m2m, h264]`
+     * - Linux → `[h264_cuvid, h264_vaapi, h264]`
      * - [FfmpegCodec.UNKNOWN]：空链（调用方据此放弃而不是瞎猜）
      *
      * 顺序在运行期永不重排——硬件不会变。降级只靠 [advance] 让下标前移。

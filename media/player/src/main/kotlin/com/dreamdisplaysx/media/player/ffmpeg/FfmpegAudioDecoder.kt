@@ -151,30 +151,35 @@ internal class FfmpegAudioDecoder(
         // memory and filled by `av_channel_layout_default`, which is what
         // swresample expects on the output side.
         val outLayout = AVChannelLayout()
-        avutil.av_channel_layout_default(outLayout, TARGET_CHANNELS)
+        return try {
+            avutil.av_channel_layout_default(outLayout, TARGET_CHANNELS)
 
-        val ctxSwr = swresample.swr_alloc()
-        if (ctxSwr == null) {
-            lastError = "swr_alloc returned null"
-            return false
+            val ctxSwr = swresample.swr_alloc()
+            if (ctxSwr == null) {
+                lastError = "swr_alloc returned null"
+                return false
+            }
+            val setOptsRc = swresample.swr_alloc_set_opts2(
+                ctxSwr, outLayout, avutil.AV_SAMPLE_FMT_S16, TARGET_RATE,
+                srcLayout, ctx.sample_fmt(), srcRate,
+                0, null,
+            )
+            if (setOptsRc < 0) {
+                lastError = "swr_alloc_set_opts2 failed: rc=$setOptsRc"
+                swresample.swr_free(ctxSwr)
+                return false
+            }
+            if (swresample.swr_init(ctxSwr) < 0) {
+                lastError = "swr_init failed"
+                swresample.swr_free(ctxSwr)
+                return false
+            }
+            swr = ctxSwr
+            true
+        } finally {
+            avutil.av_channel_layout_uninit(outLayout)
+            outLayout.close()
         }
-        val setOptsRc = swresample.swr_alloc_set_opts2(
-            ctxSwr, outLayout, avutil.AV_SAMPLE_FMT_S16, TARGET_RATE,
-            srcLayout, ctx.sample_fmt(), srcRate,
-            0, null,
-        )
-        if (setOptsRc < 0) {
-            lastError = "swr_alloc_set_opts2 failed: rc=$setOptsRc"
-            swresample.swr_free(ctxSwr)
-            return false
-        }
-        if (swresample.swr_init(ctxSwr) < 0) {
-            lastError = "swr_init failed"
-            swresample.swr_free(ctxSwr)
-            return false
-        }
-        swr = ctxSwr
-        return true
     }
 
     /**

@@ -74,6 +74,28 @@ class FfmpegHwBackendPolicyTest {
     }
 
     @Test
+    fun linuxChainExcludesV4l2m2mToAvoidLoopbackHijack() {
+        val h264Linux = FfmpegHwBackendPolicy.chain(FfmpegCodec.H264, FfmpegHwBackendPolicy.Platform.LINUX)
+            .map { it.decoderName }
+        val hevcLinux = FfmpegHwBackendPolicy.chain(FfmpegCodec.HEVC, FfmpegHwBackendPolicy.Platform.LINUX)
+            .map { it.decoderName }
+        assertTrue("h264_v4l2m2m" !in h264Linux, "Linux auto-probe must not include v4l2m2m: $h264Linux")
+        assertTrue("hevc_v4l2m2m" !in hevcLinux, "Linux auto-probe must not include v4l2m2m: $hevcLinux")
+
+        val forced = assertNotNull(
+            select(
+                codec = FfmpegCodec.H264,
+                platform = FfmpegHwBackendPolicy.Platform.LINUX,
+                override = "h264_v4l2m2m",
+            ),
+        )
+        assertEquals("h264_v4l2m2m", forced.decoderName)
+        assertEquals(FfmpegHwBackendKind.DESKTOP, forced.kind)
+        assertTrue(forced.hardware)
+        assertEquals(-1, forced.step)
+    }
+
+    @Test
     fun desktopHardwareRungsAreNotMediacodec() {
         // The regression this whole kind field exists for: a desktop hardware rung is
         // hardware=true but must NOT be configured with AV_PIX_FMT_MEDIACODEC, or

@@ -165,7 +165,7 @@ internal class FfmpegDemuxer(
             avutil.av_dict_free(opts)
             if (orc < 0) {
                 lastError = "avformat_open_input failed: ${ffErr(orc)}"
-                avformat.avformat_close_input(ctx)
+                if (!ctx.isNull) avformat.avformat_close_input(ctx)
                 return false
             }
 

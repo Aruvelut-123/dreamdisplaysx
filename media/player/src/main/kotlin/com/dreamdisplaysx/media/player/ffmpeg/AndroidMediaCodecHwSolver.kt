@@ -195,6 +195,7 @@ internal class AndroidMediaCodecHwSolver(
             lastError = "MediaCodec bridge unavailable (not Android, or FFmpeg build lacks mediacodec)"
             return false
         }
+        var localCtx: AVCodecContext? = null
         return try {
             val codec: AVCodec = avcodec.avcodec_find_decoder_by_name(decoderName)
                 ?: run {
@@ -206,6 +207,7 @@ internal class AndroidMediaCodecHwSolver(
                     lastError = "avcodec_alloc_context3 returned null for '$decoderName'"
                     return false
                 }
+            localCtx = c
             c.width(width)
             c.height(height)
             // 只有 mediacodec 包装器要预设像素格式。桌面硬解（cuvid/qsv/d3d11va/
@@ -216,7 +218,21 @@ internal class AndroidMediaCodecHwSolver(
             }
 
             if (extradata != null && extradata.isNotEmpty()) {
-                val ptr = BytePointer(extradata.size.toLong())
+                // AVCodecContext.extradata MUST be allocated via the av_malloc family with
+                // AV_INPUT_BUFFER_PADDING_SIZE zeroed trailing bytes: avcodec_free_context()
+                // always frees it with av_freep(&avctx->extradata). Allocating via JavaCPP's
+                // BytePointer(size) attaches a GC DeallocatorReference (C++ delete[]), causing
+                // use-after-free while open and a double-free SIGABRT (exit code 6) once
+                // avcodec_free_context() and JavaCPP's DeallocatorThread both free the buffer.
+                val allocSize = extradata.size.toLong() + avcodec.AV_INPUT_BUFFER_PADDING_SIZE
+                val raw = avutil.av_mallocz(allocSize)
+                if (raw == null || raw.isNull) {
+                    lastError = "av_mallocz($allocSize) failed for extradata"
+                    avcodec.avcodec_free_context(c)
+                    localCtx = null
+                    return false
+                }
+                val ptr = BytePointer(raw).capacity(allocSize).limit(allocSize)
                 ptr.put(extradata, 0, extradata.size)
                 c.extradata(ptr)
                 c.extradata_size(extradata.size)
@@ -238,10 +254,12 @@ internal class AndroidMediaCodecHwSolver(
             if (rc < 0) {
                 lastError = "avcodec_open2('$decoderName') failed: ${ffErr(rc)}"
                 avcodec.avcodec_free_context(c)
+                localCtx = null
                 return false
             }
 
             ctx = c
+            localCtx = null
             packet = avcodec.av_packet_alloc()
             frame = avutil.av_frame_alloc()
             swFrame = avutil.av_frame_alloc()
@@ -262,6 +280,7 @@ internal class AndroidMediaCodecHwSolver(
             )
             true
         } catch (t: Throwable) {
+            if (ctx == null) localCtx?.let { runCatching { avcodec.avcodec_free_context(it) } }
             lastError = "open threw ${t::class.simpleName}: ${t.message}"
             logger.error("open($decoderName) failed: ${t.message}")
             close()
@@ -481,6 +500,10 @@ internal class AndroidMediaCodecHwSolver(
         val dstPtr = BytePointer(out)
         dstData.put(0L, dstPtr)
         dstStride.put(0L, w * 4)
+        for (i in 1L until 4L) {
+            dstData.put(i, null)
+            dstStride.put(i, 0)
+        }
 
         val scaled = swscale.sws_scale(scaler, srcData, srcStride, 0, h, dstData, dstStride)
         dstPtr.close()

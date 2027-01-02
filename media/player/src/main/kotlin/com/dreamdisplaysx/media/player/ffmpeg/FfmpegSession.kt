@@ -204,6 +204,10 @@ internal class FfmpegSession(
     @Volatile
     private var decodeThread: Thread? = null
 
+    /** 当前 live（或回放）视频解码线程的独立停止标记，供 [stopLiveVideoOnly] 在不停音频的情况下通知退出。 */
+    @Volatile
+    private var liveVideoStop: AtomicBoolean? = null
+
     /**
      * 独立音频线程，仅在 [audioDemuxer] 非 null 时启动。
      *
@@ -845,13 +849,15 @@ internal class FfmpegSession(
      * 错误（上报给上层）、以及 [stopPipeline] 把 [stopped] 置位（静默退出）。
      */
     private fun startDecodeLoop() {
+        val stopFlag = AtomicBoolean(false)
+        liveVideoStop = stopFlag
         val thread = Thread({
             try {
-                decodeLoop()
+                decodeLoop(stopFlag)
             } catch (t: Throwable) {
                 // 绝不让异常穿透到线程默认处理器：那会把整条播放静默掐断而没有日志。
                 logger.error("{} decode loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
-                if (!stopped.get() && !released.get()) {
+                if (!stopFlag.get() && !stopped.get() && !released.get()) {
                     onStreamEnd(t.message ?: "ffmpeg decode failed", false)
                 }
             }
@@ -861,10 +867,10 @@ internal class FfmpegSession(
         thread.start()
     }
 
-    private fun decodeLoop() {
+    private fun decodeLoop(stopFlag: AtomicBoolean) {
         val dm = demuxer ?: return
         val sv = solver ?: return
-        while (!stopped.get() && !released.get()) {
+        while (!stopFlag.get() && !stopped.get() && !released.get()) {
             // readPacket() rather than readVideoPacket(): a demuxer with one
             // reader is what keeps the two decoders serialised, and it is the
             // only way the audio side ever sees a packet. readVideoPacket()
@@ -925,12 +931,14 @@ internal class FfmpegSession(
 
     /** 回放阶段：把快照包喂给解码器并交付帧，包耗尽后保持最后一帧等待直播接入。 */
     private fun startReplayDecodeLoop(sv: AndroidMediaCodecHwSolver, content: ReplaySnapshot.Content) {
+        val stopFlag = AtomicBoolean(false)
+        liveVideoStop = stopFlag
         val thread = Thread({
             try {
                 val packets = content.packets
                 var buf: ByteBuffer? = null
                 for (p in packets) {
-                    if (stopped.get() || released.get()) return@Thread
+                    if (stopFlag.get() || stopped.get() || released.get()) return@Thread
                     val size = p.data.size
                     var b = buf
                     if (b == null || b.capacity() < size) {
@@ -951,7 +959,7 @@ internal class FfmpegSession(
                     }
                 }
                 // 快照播完：保持画面，不做 EOS 上报——直播接入由 attachLiveAfterReplay 负责。
-                while (!stopped.get() && !released.get()) {
+                while (!stopFlag.get() && !stopped.get() && !released.get()) {
                     try {
                         Thread.sleep(50L)
                     } catch (_: InterruptedException) {
@@ -1111,7 +1119,7 @@ internal class FfmpegSession(
         } else {
                 ptsMicros * 1_000L
             }
-        surface.publish(spare, frameSize, ptsNanos)
+        surface.present(spare, ptsNanos)
         lastFrame.set(System.nanoTime())
 
         // FPS 与帧间隔统计
@@ -1214,6 +1222,8 @@ internal class FfmpegSession(
      */
     private fun stopPipeline(waitForThread: Boolean) {
         stopped.set(true)
+        liveVideoStop?.set(true)
+        liveVideoStop = null
         val t = decodeThread
         if (waitForThread && t != null && t !== Thread.currentThread()) {
             runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
@@ -1518,7 +1528,7 @@ internal class FfmpegSession(
         } else {
             ptsMicros * 1_000L
         }
-        incomingSurface.publish(spare, frameSize, ptsNanos)
+        incomingSurface.present(spare, ptsNanos)
         if (!incomingHasFrame) {
             incomingHasFrame = true
             logger.info("{} incoming first frame delivered {}x{}", debugLabel, ew, eh)
@@ -1548,6 +1558,8 @@ internal class FfmpegSession(
 
     /** 只停 live 的**视频**解码线程并释放它的 solver \/ demuxer（音轨、时钟、surface 队列不动）。 */
     private fun stopLiveVideoOnly() {
+        liveVideoStop?.set(true)
+        liveVideoStop = null
         val t = decodeThread
         if (t != null && t !== Thread.currentThread()) {
             runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
