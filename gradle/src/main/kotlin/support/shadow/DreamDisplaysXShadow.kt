@@ -1,9 +1,15 @@
 package support.shadow
 
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+import org.gradle.api.DefaultTask
 import org.gradle.api.file.CopySpec
-import org.gradle.api.file.FileSystemLocation
-import org.gradle.api.provider.Provider
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+import java.io.File
+import java.util.zip.ZipFile
 
 val dreamDisplaysSharedModules = listOf(
     ":platform:client:common",
@@ -116,15 +122,41 @@ val dreamDisplaysBundledJniShimPlatforms = listOf(
 )
 
 /**
- * Adds the `libjni*` entries of the resolved bytedeco classifier jars in
- * [shimArchives] to this ShadowJar.
+ * Extracts the `libjni*` JavaCPP JNI shims from the bytedeco classifier jars
+ * [archives] into [outputDirectory], keeping the jars' original resource paths
+ * (desktop: `org/bytedeco/{ffmpeg,javacpp}/<platform>/`, Android:
+ * `lib/<abi>/`). Only the JNI wrappers are kept; the FFmpeg shared libraries
+ * still come from the downloaded runtime archive.
  *
- * Only the JavaCPP JNI wrappers are bundled here; the FFmpeg shared libraries
- * themselves still come from the downloaded runtime archive.
+ * Uses plain `java.util.zip` instead of `Project.zipTree`: touching the
+ * project from task execution breaks Gradle's configuration cache.
  */
-fun ShadowJar.includeFfmpegJniShims(shimArchives: Provider<Set<FileSystemLocation>>) {
-    from(shimArchives.map { files -> files.map { this.project.zipTree(it.asFile) } }) {
-        include("**/libjni*")
+abstract class ExtractFfmpegJniShims : DefaultTask() {
+    @get:InputFiles
+    abstract val archives: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun extract() {
+        val dest = outputDirectory.get().asFile
+        dest.deleteRecursively()
+        dest.mkdirs()
+        archives.files.forEach { archive ->
+            ZipFile(archive).use { zip ->
+                for (entry in zip.entries()) {
+                    val name = entry.name
+                    if (!entry.isDirectory && name.substringAfterLast('/').startsWith("libjni")) {
+                        val out = File(dest, name)
+                        out.parentFile?.mkdirs()
+                        zip.getInputStream(entry).use { input ->
+                            out.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

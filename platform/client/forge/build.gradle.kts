@@ -1,6 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
 import support.shadow.dreamDisplaysBundledJniShimPlatforms
-import support.shadow.includeFfmpegJniShims
+import support.shadow.ExtractFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -103,6 +103,11 @@ val javaNewerCompileApis: Configuration = configurations.getByName("javaNewerCom
 val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
     isCanBeConsumed = false
     isCanBeResolved = true
+}
+
+val unpackFfmpegJniShims = tasks.register<ExtractFfmpegJniShims>("unpackFfmpegJniShims") {
+    archives.from(ffmpegJniShims)
+    outputDirectory.set(layout.buildDirectory.dir("generated/ffmpegJniShims"))
 }
 
 dependencies {
@@ -283,7 +288,7 @@ tasks.shadowJar {
     archiveClassifier.set("dev-shadow")
     destinationDirectory.set(layout.buildDirectory.dir("devlibs"))
     includeDreamDisplaysXSharedContents()
-    includeFfmpegJniShims(ffmpegJniShims.elements)
+    from(unpackFfmpegJniShims)
     relocateDreamDisplaysXSharedPackages()
     if (scVersions.getOrNull("joml.version") != null) {
         dependencies { include(dependency("org.joml:joml")) }

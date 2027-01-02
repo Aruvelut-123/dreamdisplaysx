@@ -72,8 +72,13 @@ class FfmpegShadowWiringTest {
             )
         }
         assertTrue(
-            shadowText.contains("include(\"**/libjni*\")"),
-            "includeFfmpegJniShims must only add libjni* entries",
+            shadowText.contains("abstract class ExtractFfmpegJniShims") &&
+                shadowText.contains("startsWith(\"libjni\")"),
+            "ExtractFfmpegJniShims must extract only libjni* entries from the classifier jars",
+        )
+        assertFalse(
+            shadowText.contains("zipTree("),
+            "shim extraction must not call Project.zipTree at execution time (configuration cache)",
         )
 
         for (loader in listOf("fabric", "neoforge", "forge")) {
@@ -82,7 +87,8 @@ class FfmpegShadowWiringTest {
             val text = buildFile.readText()
             assertTrue(
                 text.contains("configurations.create(\"ffmpegJniShims\")") &&
-                    text.contains("includeFfmpegJniShims(ffmpegJniShims.elements)"),
+                    text.contains("tasks.register<ExtractFfmpegJniShims>(\"unpackFfmpegJniShims\")") &&
+                    text.contains("from(unpackFfmpegJniShims)"),
                 "platform/client/$loader/build.gradle.kts must bundle the JavaCPP JNI shims into shadowJar",
             )
             assertTrue(

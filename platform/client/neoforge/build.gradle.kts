@@ -1,6 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
 import support.shadow.dreamDisplaysBundledJniShimPlatforms
-import support.shadow.includeFfmpegJniShims
+import support.shadow.ExtractFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -97,6 +97,11 @@ configurations.all {
 val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
     isCanBeConsumed = false
     isCanBeResolved = true
+}
+
+val unpackFfmpegJniShims = tasks.register<ExtractFfmpegJniShims>("unpackFfmpegJniShims") {
+    archives.from(ffmpegJniShims)
+    outputDirectory.set(layout.buildDirectory.dir("generated/ffmpegJniShims"))
 }
 
 dependencies {
@@ -249,7 +254,7 @@ tasks.shadowJar {
     archiveBaseName.set("dreamdisplaysx-neoforge")
     archiveVersion.set("$activeStonecutterVersion-${rootProject.version}")
     includeDreamDisplaysXSharedContents()
-    includeFfmpegJniShims(ffmpegJniShims.elements)
+    from(unpackFfmpegJniShims)
     relocateDreamDisplaysXSharedPackages()
     from(tasks.named("jarJar")) {
         exclude("META-INF/jarjar/sqlite-jdbc-*.jar")

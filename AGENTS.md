@@ -1549,8 +1549,13 @@ offline on the missing Loom plugin.
 - `dreamDisplaysBundledJniShimPlatforms` (in `DreamDisplaysXShadow.kt`) names the six non-Windows bytedeco
   classifiers (`linux-x86_64`, `linux-arm64`, `macosx-x86_64`, `macosx-arm64`, `android-arm64`, `android-x86_64`).
   Each loader's `ffmpegJniShims` configuration resolves the `org.bytedeco:ffmpeg:<ver>:<classifier>` and
-  `org.bytedeco:javacpp:<ver>:<classifier>` jars, and `includeFfmpegJniShims(...)` in `shadowJar` adds only
-  their `libjni*` entries (the FFmpeg shared libraries still come from the downloaded runtime archive).
+  `org.bytedeco:javacpp:<ver>:<classifier>` jars, an `unpackFfmpegJniShims` task built on the
+  `ExtractFfmpegJniShims` task class strips those jars down to their `libjni*` entries (keeping bytedeco's
+  original resource paths), and `shadowJar` copies that task's output (the FFmpeg shared libraries still come
+  from the downloaded runtime archive).
+  Do **not** resolve those jars inside `shadowJar` with `Task.project.zipTree(...)`: Gradle's configuration
+  cache rejects `Task.project` access from task execution (`Invocation of 'Task.project' ... is unsupported`).
+  `ExtractFfmpegJniShims` therefore reads its `archives` input files with `java.util.zip.ZipFile`.
   Classifier names are bytedeco's (`linux-arm64`, `macosx-*`, android abi paths `lib/<abi>/`), not the
   runtime directory names (`Linux/aarch64`, `Mac/...`, `Android/...`).
 - `FfmpegNatives.ensureBundledJniShims()` copies those resources into the downloaded FFmpeg runtime directory
