@@ -16,7 +16,6 @@ plugins {
 
 repositories {
     mavenCentral()
-    maven("https://maven.minecraftforge.net/")
     maven("https://jitpack.io")
     maven("https://maven.fabricmc.net/")
     maven(rootProject.layout.projectDirectory.dir(".gradle/loom-cache/remapped_mods")) {
@@ -316,4 +315,40 @@ tasks.withType<AbstractArchiveTask>().configureEach {
 
 if (needsLwjglArm64) {
     tasks.matching { it.name == "prepareForgeClientRun" }.configureEach { dependsOn(unpackLwjglArm64) }
+}
+
+// Pre-seed NFRT's artifact manifest with legacy Forge/MCP external tools omitted from
+// ModDevGradle's default manifest so NeoFormRuntime resolves them via Gradle's mirror/cache
+// instead of downloading directly from maven.minecraftforge.net. Each coordinate gets its own
+// non-transitive configuration so distinct versions of installertools are not collapsed.
+val legacyNfrtExternalTools = when (scVersion("minecraft.version")) {
+    "1.18.2" -> listOf(
+        "net.minecraftforge:installertools:1.2.0:fatjar@jar",
+        "net.minecraftforge:installertools:1.2.10:fatjar@jar",
+        "net.minecraftforge:mergetool:1.1.3:fatjar@jar",
+        "net.minecraftforge:ForgeAutoRenamingTool:0.1.17:all@jar",
+    )
+    "1.19.4" -> listOf(
+        "net.minecraftforge:installertools:1.2.0:fatjar@jar",
+        "net.minecraftforge:installertools:1.3.0:fatjar@jar",
+        "net.minecraftforge:mergetool:1.1.5:fatjar@jar",
+        "net.minecraftforge:ForgeAutoRenamingTool:0.1.22:all@jar",
+    )
+    "1.20.1" -> listOf(
+        "net.minecraftforge:installertools:1.2.0:fatjar@jar",
+        "net.minecraftforge:installertools:1.3.2:fatjar@jar",
+        "net.minecraftforge:ForgeAutoRenamingTool:1.0.2:all@jar",
+    )
+    else -> emptyList()
+}
+val legacyNfrtToolConfigs = legacyNfrtExternalTools.mapIndexed { idx, coord ->
+    configurations.create("legacyNfrtExternalTool$idx") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+        isTransitive = false
+        dependencies.add(project.dependencies.create(coord))
+    }
+}
+tasks.withType<net.neoforged.nfrtgradle.NeoFormRuntimeTask>().configureEach {
+    legacyNfrtToolConfigs.forEach { addArtifactsToManifest(it) }
 }

@@ -81,12 +81,14 @@ if (activeStonecutterVersion == paperPinVersion) {
             group = "build"
             description = "Builds the $legacyVersion Paper classes bundled into the Paper jar."
             val versionsJsonFile = rootProject.file("versions.json")
-            val gradlewPath = rootProject.file("gradlew").absolutePath
+            val isWindows = System.getProperty("os.name").lowercase().contains("win")
+            val gradlewPath = rootProject.file(if (isWindows) "gradlew.bat" else "gradlew").absolutePath
             val rootDir = rootProject.projectDir
             val pinVersion = paperPinVersion
             outputs.file(legacyPaperJar(legacyVersion))
             outputs.upToDateWhen { false }
             doLast {
+                val taskLogger = this.logger
                 val originalText = versionsJsonFile.readText()
                 val legacyText = originalText.replaceFirst("\"active\": \"$pinVersion\"", "\"active\": \"$legacyVersion\"")
                 check(legacyText != originalText) {
@@ -94,12 +96,19 @@ if (activeStonecutterVersion == paperPinVersion) {
                 }
                 versionsJsonFile.writeText(legacyText)
                 try {
-                    val exitCode = ProcessBuilder(gradlewPath, ":platform:server:reobfJar")
+                    val process = ProcessBuilder(
+                        gradlewPath,
+                        ":platform:server:reobfJar",
+                        "--no-daemon",
+                        "-Ddreamdisplaysx.skipForge=true",
+                    )
                         .directory(rootDir)
-                        .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                        .redirectError(ProcessBuilder.Redirect.INHERIT)
+                        .redirectErrorStream(true)
                         .start()
-                        .waitFor()
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { taskLogger.lifecycle(it) }
+                    }
+                    val exitCode = process.waitFor()
                     check(exitCode == 0) { "Nested Gradle build for the $legacyVersion Paper classes failed with exit code $exitCode." }
                 } finally {
                     versionsJsonFile.writeText(originalText)
@@ -136,6 +145,7 @@ if (activeStonecutterVersion == paperPinVersion) {
         val pinVersion = paperPinVersion
         val currentVersion = activeStonecutterVersion
         doLast {
+            val taskLogger = this.logger
             val originalText = versionsJsonFile.readText()
             val pinnedText = originalText.replaceFirst(
                 "\"active\": \"$currentVersion\"",
@@ -146,12 +156,14 @@ if (activeStonecutterVersion == paperPinVersion) {
             }
             versionsJsonFile.writeText(pinnedText)
             try {
-                val exitCode = ProcessBuilder(gradlewPath, ":platform:server:shadowJar")
+                val process = ProcessBuilder(gradlewPath, ":platform:server:shadowJar", "--no-daemon")
                     .directory(rootDir)
-                    .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .redirectErrorStream(true)
                     .start()
-                    .waitFor()
+                process.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { taskLogger.lifecycle(it) }
+                }
+                val exitCode = process.waitFor()
                 check(exitCode == 0) { "Nested Gradle build for the pinned Paper jar failed with exit code $exitCode." }
             } finally {
                 versionsJsonFile.writeText(originalText)
