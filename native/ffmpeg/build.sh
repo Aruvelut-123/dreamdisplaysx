@@ -459,6 +459,11 @@ if ! ./configure "${CONFIGURE_FLAGS[@]}" > "$WORK/configure.out" 2>&1; then
   exit 1
 fi
 tail -40 "$WORK/configure.out"
+if [[ ! -f libavformat/protocol_list.c ]] || ! grep -Fq 'ff_https_protocol' libavformat/protocol_list.c; then
+  echo "ERROR: https protocol was disabled during FFmpeg configure for $PLATFORM" >&2
+  grep -nE 'securetransport|mbedtls|schannel|https|tls' "$WORK/configure.out" ffbuild/config.log >&2 || true
+  exit 1
+fi
 
 echo ">>> Building with $N_JOBS job(s)"
 make -j"$N_JOBS"
@@ -662,13 +667,18 @@ else
   done
   AVFORMAT_LIB=$(find . -maxdepth 1 -type f -name 'libavformat*' | head -1)
   if command -v strings >/dev/null 2>&1; then
+    # Write strings to a file before grepping: Xcode's llvm-strings exits
+    # non-zero ("failed to flush output") on SIGPIPE when grep -q exits early,
+    # which triggers a false failure under `set -euo pipefail`.
+    AVFORMAT_STRINGS="$WORK/avformat.strings"
+    strings "$AVFORMAT_LIB" > "$AVFORMAT_STRINGS"
     if [[ "$PLATFORM" == macos-* ]]; then
-      if ! strings "$AVFORMAT_LIB" | grep -q "Unable to create SSL context"; then
+      if ! grep -Fq "Unable to create SSL context" "$AVFORMAT_STRINGS"; then
         echo "ERROR: Secure Transport TLS missing from $AVFORMAT_LIB" >&2
         exit 1
       fi
     else
-      if ! strings "$AVFORMAT_LIB" | grep -q "mbedtls_ssl_handshake returned"; then
+      if ! grep -Fq "mbedtls_ssl_handshake returned" "$AVFORMAT_STRINGS"; then
         echo "ERROR: Mbed TLS missing from $AVFORMAT_LIB" >&2
         exit 1
       fi
@@ -677,18 +687,28 @@ else
   fi
   if [[ "$PLATFORM" == macos-* ]]; then
     for dylib in *.dylib; do
-      if otool -L "$dylib" | tail -n +2 | grep -qE '/Users/runner|/opt/homebrew|/usr/local/opt|'"$PREFIX"; then
+      OTOOL_OUT="$WORK/otool.out"
+      otool -L "$dylib" | tail -n +2 > "$OTOOL_OUT"
+      if grep -Eq '/Users/runner|/opt/homebrew|/usr/local/opt|'"$PREFIX" "$OTOOL_OUT"; then
         echo "ERROR: unexpected external/build-prefix dylib dependency in $dylib:" >&2
         otool -L "$dylib" >&2
         exit 1
       fi
     done
+    otool -L "$AVFORMAT_LIB" > "$WORK/avformat.otool"
+    if ! grep -Fq 'Security.framework' "$WORK/avformat.otool"; then
+      echo "ERROR: Security.framework not linked into $AVFORMAT_LIB:" >&2
+      cat "$WORK/avformat.otool" >&2
+      exit 1
+    fi
     echo "  ✓ macOS dylib install names clean"
   elif [[ "$PLATFORM" == linux-* ]] && command -v readelf >/dev/null 2>&1; then
     for so in *.so*; do
-      if readelf -d "$so" | grep -E 'NEEDED' | grep -qE 'libdrm|libxcb|liblzma|libbz2|libX11|libSDL2'; then
+      READELF_OUT="$WORK/readelf.out"
+      readelf -d "$so" > "$READELF_OUT"
+      if grep -Eq 'NEEDED.*(libdrm|libxcb|liblzma|libbz2|libX11|libSDL2)' "$READELF_OUT"; then
         echo "ERROR: unexpected desktop-runner dependency in $so:" >&2
-        readelf -d "$so" | grep 'NEEDED' >&2
+        grep 'NEEDED' "$READELF_OUT" >&2 || true
         exit 1
       fi
     done
@@ -701,8 +721,10 @@ fi
 if [[ "$PLATFORM" == android-* ]]; then
   AVCODEC_LIB=$(find . -maxdepth 1 -type f -name 'libavcodec*' | head -1)
   if command -v strings >/dev/null 2>&1; then
+    AVCODEC_STRINGS="$WORK/avcodec.strings"
+    strings "$AVCODEC_LIB" > "$AVCODEC_STRINGS"
     for dec in h264_mediacodec hevc_mediacodec; do
-      if ! strings "$AVCODEC_LIB" | grep -qx "$dec"; then
+      if ! grep -Fqx "$dec" "$AVCODEC_STRINGS"; then
         echo "ERROR: $dec is not registered in $AVCODEC_LIB" >&2
         exit 1
       fi
