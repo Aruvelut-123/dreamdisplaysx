@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Port the files touched by one upstream commit into the fork, translating the
-# com.dreamdisplays identifiers to com.dreamdisplayx on the way.
+# com.dreamdisplays identifiers to com.dreamdisplaysx on the way.
 #
 #   scripts/port_upstream_commit.sh <upstream-commit> [path-filter ...]
 #

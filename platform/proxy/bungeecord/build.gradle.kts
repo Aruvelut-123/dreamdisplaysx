@@ -1,7 +1,7 @@
 plugins {
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.serialization-conventions")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.serialization-conventions")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.platformweaver)
 }
 
@@ -37,8 +37,8 @@ tasks.jar {
 }
 
 tasks.shadowJar {
-    archiveBaseName.set("dreamdisplayx-bungeecord")
-    val prefix = "com.dreamdisplayx.libs"
+    archiveBaseName.set("dreamdisplaysx-bungeecord")
+    val prefix = "com.dreamdisplaysx.libs"
     listOf(
         "kotlin",
         "kotlinx.serialization",

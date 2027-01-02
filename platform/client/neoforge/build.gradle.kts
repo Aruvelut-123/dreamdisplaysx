@@ -1,4 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
+import support.shadow.dreamDisplaysBundledJniShimPlatforms
+import support.shadow.ExtractFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -6,9 +8,9 @@ import support.stonecutter.StonecutterVersions
 plugins {
     id("net.neoforged.moddev")
     id("maven-publish")
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.native-resources")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.native-resources")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.platformweaver)
 }
 
@@ -30,9 +32,9 @@ sourceSets.main {
     kotlin.srcDir(project(":platform:server").layout.buildDirectory.dir("generated/chisel/main/kotlin"))
     // Translations live once in :platform:resources and are pulled in here instead of being duplicated per platform.
     // The lang/client/ split is source-tree organization only; vanilla's language system requires the actual
-    // jar to have client lang files directly under assets/dreamdisplayx/lang/, so processResources flattens it back.
+    // jar to have client lang files directly under assets/dreamdisplaysx/lang/, so processResources flattens it back.
     resources.srcDir(project(":platform:resources").file("src/main/resources"))
-    resources.exclude("assets/dreamdisplayx/lang/client/**")
+    resources.exclude("assets/dreamdisplaysx/lang/client/**")
 }
 
 platformweaver {
@@ -90,6 +92,18 @@ configurations.all {
     resolutionStrategy.force("org.slf4j:slf4j-api:2.0.9")
 }
 
+// JavaCPP / FFmpeg JNI shims for the non-Windows platforms. The downloaded FFmpeg
+// runtime archives for those platforms contain no shims, only the FFmpeg libraries.
+val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
+val unpackFfmpegJniShims = tasks.register<ExtractFfmpegJniShims>("unpackFfmpegJniShims") {
+    archives.from(ffmpegJniShims)
+    outputDirectory.set(layout.buildDirectory.dir("generated/ffmpegJniShims"))
+}
+
 dependencies {
     "javaNewerCompileApis"(libs.platformweaverAnnotations)
     compileOnly(files(configurations.getByName("javaNewerCompileApis")))
@@ -128,6 +142,8 @@ dependencies {
     vendoredLibraries(libs.exposedJdbc)
     vendoredLibraries(libs.exposedMigrationJdbc)
     vendoredLibraries(libs.hikari)
+    vendoredLibraries(libs.javacpp)
+    vendoredLibraries(libs.ffmpeg)
     shadow(project(":core"))
     shadow(project(":api"))
     shadow(project(":util"))
@@ -149,6 +165,12 @@ dependencies {
     shadow(libs.exposedMigrationJdbc)
     shadow(libs.hikari)
     shadow(libs.zxingCore)
+    shadow(libs.javacpp)
+    shadow(libs.ffmpeg)
+    dreamDisplaysBundledJniShimPlatforms.forEach { platform ->
+        add(ffmpegJniShims.name, "org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$platform")
+        add(ffmpegJniShims.name, "org.bytedeco:javacpp:${libs.versions.javacpp.get()}:$platform")
+    }
 }
 
 neoForge {
@@ -157,7 +179,7 @@ neoForge {
     }
     accessTransformers.from(file("src/main/resources/META-INF/accesstransformer.cfg"))
     mods {
-        register("dreamdisplayx") {
+        register("dreamdisplaysx") {
             sourceSet(sourceSets.main.get())
             sourceSet(mainSourceSetOf(":platform:client:common"))
             sourceSet(mainSourceSetOf(":core"))
@@ -184,8 +206,8 @@ neoForge {
 }
 
 tasks.processResources {
-    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplayx/lang/client")) {
-        into("assets/dreamdisplayx/lang")
+    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplaysx/lang/client")) {
+        into("assets/dreamdisplaysx/lang")
     }
     val projectVersion = project.version.toString()
     val neoForgeLoaderRange = scVersion("neoforge.loader.range")
@@ -204,10 +226,10 @@ tasks.processResources {
             )
         )
     }
-    filesMatching(listOf("dreamdisplayx.mixins.json", "dreamdisplayx.server.mixins.json")) {
+    filesMatching(listOf("dreamdisplaysx.mixins.json", "dreamdisplaysx.server.mixins.json")) {
         expand(mapOf("javaVersion" to javaVersion))
     }
-    filesMatching("assets/dreamdisplayx/version.txt") {
+    filesMatching("assets/dreamdisplaysx/version.txt") {
         expand(mapOf("version" to projectVersion))
     }
 }
@@ -229,9 +251,10 @@ val trimmedSqliteJdbcJarJar = tasks.register<Zip>("trimmedSqliteJdbcJarJar") {
 
 tasks.shadowJar {
     configurations = listOf(project.configurations.getByName("shadow"))
-    archiveBaseName.set("dreamdisplayx-neoforge")
+    archiveBaseName.set("dreamdisplaysx-neoforge")
     archiveVersion.set("$activeStonecutterVersion-${rootProject.version}")
     includeDreamDisplaysXSharedContents()
+    from(unpackFfmpegJniShims)
     relocateDreamDisplaysXSharedPackages()
     from(tasks.named("jarJar")) {
         exclude("META-INF/jarjar/sqlite-jdbc-*.jar")

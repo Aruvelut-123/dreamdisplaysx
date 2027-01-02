@@ -4,41 +4,41 @@ license = "LGPL-3.0"
 
 [[mods]]
 
-modId = "dreamdisplayx"
+modId = "dreamdisplaysx"
 version = "${version}"
 displayName = "Dream DisplaysX"
-logoFile = "assets/dreamdisplayx/icon.png"
+logoFile = "assets/dreamdisplaysx/icon.png"
 authors = "Baymaxawa, arnodoelinger, INotSleep, Kolyakot33, Toffikk"
 description = "Create in-game screens to stream videos on any Minecraft server."
 
 [[mixins]]
-config = "dreamdisplayx.mixins.json"
+config = "dreamdisplaysx.mixins.json"
 
 [[mixins]]
-config = "dreamdisplayx.server.mixins.json"
+config = "dreamdisplaysx.server.mixins.json"
 
-[[dependencies.dreamdisplayx]]
+[[dependencies.dreamdisplaysx]]
 modId = "neoforge"
 type = "required"
 versionRange = "${neoforgeLoaderRange}"
 ordering = "NONE"
 side = "BOTH"
 
-[[dependencies.dreamdisplayx]]
+[[dependencies.dreamdisplaysx]]
 modId = "minecraft"
 type = "required"
 versionRange = "${minecraftRange}"
 ordering = "NONE"
 side = "BOTH"
 
-[[dependencies.dreamdisplayx]]
+[[dependencies.dreamdisplaysx]]
 modId = "luckperms"
 type = "optional"
 versionRange = "[5,)"
 ordering = "AFTER"
 side = "BOTH"
 
-[[dependencies.dreamdisplayx]]
+[[dependencies.dreamdisplaysx]]
 modId = "lambdynlights"
 type = "optional"
 versionRange = "[4,)"

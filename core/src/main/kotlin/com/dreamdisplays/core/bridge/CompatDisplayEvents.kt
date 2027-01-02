@@ -6,8 +6,8 @@ import com.dreamdisplays.api.display.event.DisplayEvents
 import com.dreamdisplays.api.display.model.property.DisplayId as CompatDisplayId
 import com.dreamdisplays.api.display.model.property.DisplayState as CompatDisplayState
 import com.dreamdisplays.api.media.model.DreamMediaException as CompatMediaException
-import com.dreamdisplayx.api.display.event.DisplayEvent as XDisplayEvent
-import com.dreamdisplayx.api.display.service.DisplayService
+import com.dreamdisplaysx.api.display.event.DisplayEvent as XDisplayEvent
+import com.dreamdisplaysx.api.display.service.DisplayService
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.function.Consumer

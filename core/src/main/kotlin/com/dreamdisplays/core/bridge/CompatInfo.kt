@@ -2,7 +2,7 @@ package com.dreamdisplays.core.bridge
 
 import com.dreamdisplays.api.display.model.DisplayInfo
 import com.dreamdisplays.api.display.model.property.DisplayId as CompatDisplayId
-import com.dreamdisplayx.api.display.model.Display as XDisplay
+import com.dreamdisplaysx.api.display.model.Display as XDisplay
 
 /**
  * Projects a fork display snapshot onto the upstream `DisplayInfo` shape.

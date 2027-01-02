@@ -12,6 +12,7 @@ Based on Dream Displays [c1824ffa](https://github.com/arnodoelinger/dreamdisplay
 - Fixed a display on a ship flickering between the hull and its old build position: the server rebroadcasts every in-range display once a second, and the client dropped its own discovered hull on each of those packets, so it rediscovered the ship every second and lost it again on the next tick. The reset now only happens when the anchor actually moves.
 - Mod logs are mirrored to `DreamDisplaysX/<channel>.log`, rotated and pruned, alongside the vanilla log.
 ### Fixes
+- Fixed the client crashing with `IndexOutOfBoundsException` in `InputConstants.isKeyDown` right after a world loads on 26.3: the unbound hotkey default used the GLFW-era `-1`, which is not `InputConstants.UNKNOWN` on 26.3's SDL scancodes, and `KeyMapping.setAll()` read the key-state buffer with it. Defaults now resolve to the version's own `UNKNOWN`, and `options.txt` entries saved as `key.keyboard.-1` by older builds are repaired on the first tick.
 - The mute button and a 0 % volume slider now silence a display: silence is written as libvlc's player-level mute flag instead of `volume = 0`, which does not survive the Android `aout` rebuild that every DASH seek triggers.
 - A display no longer drifts quiet after a while on Android: the mixer level and the mute flag are re-asserted on every PLAYING event and polled once per second, so an `aout` rebuild cannot leave the sound at the platform default.
 - Fixed Android video going permanently silent a few minutes in: a DASH fragment boundary was mistaken for the end of the stream, and each false end burned two AudioTrack slots until the process hit the platform cap. Only a position within the end window retires the players now; anything else resumes the existing ones in place.
@@ -24,6 +25,11 @@ Based on Dream Displays [c1824ffa](https://github.com/arnodoelinger/dreamdisplay
 - Fixed the frame rate collapsing again on the renamed `MobileGL` GLES bridge: the probe only knew the older `MobileGlues` spelling, so the `PBO` ring with its emulated fence waits came back. It now matches the `mobilegl` prefix, and the upload-path line logs the renderer strings it saw.
 - Fixed a hull-mounted display juddering against a moving ship: one frame asked for the structure transform from the renderer, the distance census, the acoustic plane and the crosshair test, each paying the full reflective lookup. Those readers now share one read per frame.
 - Sable support (1.21.1, experimental): a display on a sub-level is drawn, sounded and kept loaded at the sub-level's position and follows it as it moves.
+- The opt-in FFmpeg video pipeline now plays: it can decode a display's video itself while libvlc keeps the audio and the playback clock, so enabling `enable-ffmpeg-pipeline` finally shows a picture instead of being a decode path with nothing wired to it.
+- The FFmpeg native runtime is now downloaded and versioned like the libvlc one, so the FFmpeg pipeline works on a clean install instead of only where FFmpeg happened to be on the classpath.
+- The opt-in FFmpeg pipeline now opens HLS/DASH links: FFmpeg only whitelists `file,crypto,data` by default, so a manifest's own segments and sub-playlists were refused and the display stayed black while a direct `.mp4` played fine.
+- The opt-in FFmpeg pipeline now runs media URLs through the same public-host check as libvlc, so a link redirecting to an internal address is refused instead of fetched.
+- The opt-in FFmpeg pipeline now switches audio tracks instead of ignoring the request, and a Bilibili DASH source whose audio is a separate URL finally produces sound: the audio input is opened on its own and resumed at the current playback position.
 - Fixed the Forge mod crashing on launch when KotlinForForge is installed: `kotlinx-coroutines-core` ships a top-level `_COROUTINE` package that the fat jar's `kotlinx` relocation never matched, so the JVM module layer refused the duplicate export and aborted before the main menu.
 
 # 1.10.8.1 Release
@@ -467,7 +473,7 @@ Based on Dream Displays [`86ba1b61`](https://github.com/arnodoelinger/dreamdispl
   is rebuilt with matching JNI symbols, so singleplayer / integrated servers that force SQLite start without 
   crashing.
 - **Flashback replay compat** 閳?a Flashback replay server is detected (by world path) and skips opening its 
-  SQLite database, so replaying / exporting no longer leaves `dreamdisplayx.db` locked and Flashback can clean 
+  SQLite database, so replaying / exporting no longer leaves `dreamdisplaysx.db` locked and Flashback can clean 
   up its temp folder without errors.
 
 ## Server
@@ -481,7 +487,7 @@ Based on Dream Displays [`86ba1b61`](https://github.com/arnodoelinger/dreamdispl
 
 - Bilibili QR poll now reads the result `code` from the top level of the response, so `86038` (expired) and 
   `86090` (scanned) are classified correctly instead of being treated as pending.
-- Flashback replay servers now skip the SQLite / credential init entirely, so no `dreamdisplayx.db` is ever 
+- Flashback replay servers now skip the SQLite / credential init entirely, so no `dreamdisplaysx.db` is ever 
   opened on a replay world.
 
 # 1.9.3.2 Release
@@ -611,7 +617,7 @@ Based on Dream Displays 1.9.3 (https://github.com/arnodoelinger/dreamdisplays).
 - **Global Bilibili login**: OP-only `/display login` / `/display logout` commands;
   broadcasts `PlatformCredentials` to all online v2 clients.
 - **Cross-server credential sync**: SQLite/MySQL via `SqlCredentialSyncBackend`.
-- **LuckPerms support**: `dreamdisplayx.login` and `dreamdisplayx.logout` nodes (default OP).
+- **LuckPerms support**: `dreamdisplaysx.login` and `dreamdisplaysx.logout` nodes (default OP).
 
 # 1.9.5 Release
 

@@ -1,6 +1,6 @@
 plugins {
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.serialization-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.serialization-conventions")
 }
 
 dependencies {

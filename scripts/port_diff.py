@@ -37,13 +37,13 @@ BASENAME_RENAMES = {
 
 def fork_path(path: str) -> str:
     """Mirror scripts/fork_path.sh."""
-    path = path.replace("com/dreamdisplays/", "com/dreamdisplayx/")
+    path = path.replace("com/dreamdisplays/", "com/dreamdisplaysx/")
     # Resource trees use the mod id as the assets/data namespace, not a package.
-    path = path.replace("assets/dreamdisplays/", "assets/dreamdisplayx/")
-    path = path.replace("data/dreamdisplays/", "data/dreamdisplayx/")
-    path = path.replace("dreamdisplays.kotlin-conventions", "dreamdisplayx.kotlin-conventions")
-    path = path.replace("dreamdisplays.serialization-conventions", "dreamdisplayx.serialization-conventions")
-    path = path.replace("dreamdisplays.stonecutter-versions", "dreamdisplayx.stonecutter-versions")
+    path = path.replace("assets/dreamdisplays/", "assets/dreamdisplaysx/")
+    path = path.replace("data/dreamdisplays/", "data/dreamdisplaysx/")
+    path = path.replace("dreamdisplays.kotlin-conventions", "dreamdisplaysx.kotlin-conventions")
+    path = path.replace("dreamdisplays.serialization-conventions", "dreamdisplaysx.serialization-conventions")
+    path = path.replace("dreamdisplays.stonecutter-versions", "dreamdisplaysx.stonecutter-versions")
     directory, _, base = path.rpartition("/")
     base = BASENAME_RENAMES.get(base, base)
     if base.startswith("DreamDisplays") and base.endswith(".kt") and not base.startswith("DreamDisplaysX"):
@@ -59,7 +59,7 @@ def rename_idents(line: str) -> str:
     line = line.replace("DreamDisplaysX", KEEP)
     line = line.replace("DreamDisplays", "DreamDisplaysX")
     line = line.replace(KEEP, "DreamDisplaysX")
-    line = line.replace("dreamdisplays", "dreamdisplayx")
+    line = line.replace("dreamdisplays", "dreamdisplaysx")
     line = re.sub(r"\bUnstable\b", "DreamDisplaysXUnstableApi", line)
     return line
 

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "quilt_loader": {
-    "group": "dreamdisplayx",
-    "id": "dreamdisplayx",
+    "group": "dreamdisplaysx",
+    "id": "dreamdisplaysx",
     "version": "${version}",
     "metadata": {
 "name": "Dream DisplaysX",
@@ -15,12 +15,12 @@
         "Toffikk": "Developer"
       },
       "license": "LGPL-3.0",
-      "icon": "assets/dreamdisplayx/icon.png"
+      "icon": "assets/dreamdisplaysx/icon.png"
     },
     "intermediate_mappings": "net.fabricmc:intermediary",
     "entrypoints": {
       "client": [
-        "com.dreamdisplayx.platform.client.Client"
+        "com.dreamdisplaysx.platform.client.Client"
       ]
     },
     "depends": [
@@ -40,6 +40,6 @@
     "breaks": []
   },
   "mixin": [
-    "dreamdisplayx.mixins.json"
+    "dreamdisplaysx.mixins.json"
   ]
 }

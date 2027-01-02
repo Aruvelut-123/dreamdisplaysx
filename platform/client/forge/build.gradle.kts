@@ -1,4 +1,6 @@
 import support.shadow.excludeDreamDisplaysXSqliteNativeExtras
+import support.shadow.dreamDisplaysBundledJniShimPlatforms
+import support.shadow.ExtractFfmpegJniShims
 import support.shadow.includeDreamDisplaysXSharedContents
 import support.shadow.relocateDreamDisplaysXSharedPackages
 import support.stonecutter.StonecutterVersions
@@ -6,15 +8,14 @@ import org.gradle.kotlin.dsl.support.serviceOf
 
 plugins {
     id("net.neoforged.moddev.legacyforge")
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.native-resources")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.native-resources")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.platformweaver)
 }
 
 repositories {
     mavenCentral()
-    maven("https://maven.minecraftforge.net/")
     maven("https://jitpack.io")
     maven("https://maven.fabricmc.net/")
     maven(rootProject.layout.projectDirectory.dir(".gradle/loom-cache/remapped_mods")) {
@@ -39,8 +40,8 @@ evaluationDependsOn(":platform:client:fabric")
 sourceSets.main {
     kotlin.srcDir(project(":platform:server").layout.buildDirectory.dir("generated/chisel/main/kotlin"))
     resources.srcDir(project(":platform:resources").file("src/main/resources"))
-    resources.exclude("assets/dreamdisplayx/lang/client/**")
-    resources.exclude("dreamdisplayx.mixins.json", "dreamdisplayx.server.mixins.json")
+    resources.exclude("assets/dreamdisplaysx/lang/client/**")
+    resources.exclude("dreamdisplaysx.mixins.json", "dreamdisplaysx.server.mixins.json")
 }
 
 platformweaver {
@@ -93,8 +94,20 @@ configurations.all {
 
 // Compile-time-only APIs published for Java 21 (source-retention annotations, WorldGuard, whose runtime copy is
 // whatever the server ships). Resolved apart from compileClasspath so its Java 17 request stays strict for the rest.
-// Declared once by dreamdisplayx.kotlin-conventions; reused here.
+// Declared once by dreamdisplaysx.kotlin-conventions; reused here.
 val javaNewerCompileApis: Configuration = configurations.getByName("javaNewerCompileApis")
+
+// JavaCPP / FFmpeg JNI shims for the non-Windows platforms. The downloaded FFmpeg
+// runtime archives for those platforms contain no shims, only the FFmpeg libraries.
+val ffmpegJniShims: Configuration = configurations.create("ffmpegJniShims") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
+val unpackFfmpegJniShims = tasks.register<ExtractFfmpegJniShims>("unpackFfmpegJniShims") {
+    archives.from(ffmpegJniShims)
+    outputDirectory.set(layout.buildDirectory.dir("generated/ffmpegJniShims"))
+}
 
 dependencies {
     javaNewerCompileApis(libs.platformweaverAnnotations)
@@ -136,6 +149,8 @@ dependencies {
     vendoredLibraries(libs.hikari)
     scVersions.getOrNull("joml.version")?.let { vendoredLibraries("org.joml:joml:$it") }
     vendoredLibraries(libs.tukaaniXz)
+    vendoredLibraries(libs.javacpp)
+    vendoredLibraries(libs.ffmpeg)
     shadow(project(":core"))
     shadow(project(":api"))
     shadow(project(":util"))
@@ -157,11 +172,17 @@ dependencies {
     shadow(libs.exposedMigrationJdbc)
     shadow(libs.hikari)
     // sqlite-jdbc has to be a shadow dependency, exactly like on Fabric: Forge 1.18.2-1.20.1 has no
-    // jarJar, so a nested `META-INF/dreamdisplayx/sqlite-jdbc.jar` is never loaded by anything. Without
+    // jarJar, so a nested `META-INF/dreamdisplaysx/sqlite-jdbc.jar` is never loaded by anything. Without
     // the flattened classes and its `META-INF/services/java.sql.Driver` entry, Hikari's DriverManager
     // lookup fails with `java.sql.SQLException: No suitable driver`. `excludeDreamDisplaysXSqliteNativeExtras()`
     // trims the native binaries for platforms this mod never runs on.
     shadow(libs.sqliteJdbc)
+    shadow(libs.javacpp)
+    shadow(libs.ffmpeg)
+    dreamDisplaysBundledJniShimPlatforms.forEach { platform ->
+        add(ffmpegJniShims.name, "org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$platform")
+        add(ffmpegJniShims.name, "org.bytedeco:javacpp:${libs.versions.javacpp.get()}:$platform")
+    }
     scVersions.getOrNull("joml.version")?.let { shadow("org.joml:joml:$it") }
 }
 
@@ -197,7 +218,7 @@ val unpackLwjglArm64 = tasks.register<Sync>("unpackLwjglArm64Natives") {
 legacyForge {
     version = scVersion("forge.version")
     mods {
-        register("dreamdisplayx") {
+        register("dreamdisplaysx") {
             sourceSet(sourceSets.main.get())
             sourceSet(mainSourceSetOf(":platform:client:common"))
             sourceSet(mainSourceSetOf(":core"))
@@ -214,7 +235,7 @@ legacyForge {
         register("forgeClient") {
             client()
             if (needsLwjglArm64) jvmArgument("-Dorg.lwjgl.librarypath=${lwjglArm64Dir.get().asFile.absolutePath}")
-            providers.gradleProperty("dreamdisplayx.quickPlay").orNull?.let {
+            providers.gradleProperty("dreamdisplaysx.quickPlay").orNull?.let {
                 programArguments.addAll("--quickPlayMultiplayer", it)
             }
             environment("DD_NATIVE_LOG", System.getenv("DD_NATIVE_LOG") ?: "debug")
@@ -226,14 +247,14 @@ legacyForge {
     }
 }
 
-providers.gradleProperty("dreamdisplayx.runJava").orNull?.toInt()?.let { runJava ->
+providers.gradleProperty("dreamdisplaysx.runJava").orNull?.toInt()?.let { runJava ->
     val launcher = javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(runJava)) }
     tasks.withType<JavaExec>().matching { it.name.startsWith("run") }.configureEach { javaLauncher.set(launcher) }
 }
 
 tasks.processResources {
-    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplayx/lang/client")) {
-        into("assets/dreamdisplayx/lang")
+    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplaysx/lang/client")) {
+        into("assets/dreamdisplaysx/lang")
     }
     val projectVersion = project.version.toString()
     val forgeLoaderRange = scVersion("forge.loader.range")
@@ -250,7 +271,7 @@ tasks.processResources {
             )
         )
     }
-    filesMatching("assets/dreamdisplayx/version.txt") {
+    filesMatching("assets/dreamdisplaysx/version.txt") {
         expand(mapOf("version" to projectVersion))
     }
 }
@@ -262,20 +283,21 @@ java {
 
 tasks.shadowJar {
     configurations = listOf(project.configurations.getByName("shadow"))
-    archiveBaseName.set("dreamdisplayx-forge")
+    archiveBaseName.set("dreamdisplaysx-forge")
     archiveClassifier.set("dev-shadow")
     destinationDirectory.set(layout.buildDirectory.dir("devlibs"))
     includeDreamDisplaysXSharedContents()
+    from(unpackFfmpegJniShims)
     relocateDreamDisplaysXSharedPackages()
     if (scVersions.getOrNull("joml.version") != null) {
         dependencies { include(dependency("org.joml:joml")) }
-        relocate("org.joml", "com.dreamdisplayx.libs.org.joml")
+        relocate("org.joml", "com.dreamdisplaysx.libs.org.joml")
     }
     excludeDreamDisplaysXSqliteNativeExtras()
 }
 
 val reobfShadowJar = obfuscation.reobfuscate(tasks.shadowJar, sourceSets.main.get()) {
-    archiveBaseName.set("dreamdisplayx-forge")
+    archiveBaseName.set("dreamdisplaysx-forge")
     archiveClassifier.set("")
     destinationDirectory.set(rootProject.layout.buildDirectory.dir("libs"))
 }
@@ -293,4 +315,40 @@ tasks.withType<AbstractArchiveTask>().configureEach {
 
 if (needsLwjglArm64) {
     tasks.matching { it.name == "prepareForgeClientRun" }.configureEach { dependsOn(unpackLwjglArm64) }
+}
+
+// Pre-seed NFRT's artifact manifest with legacy Forge/MCP external tools omitted from
+// ModDevGradle's default manifest so NeoFormRuntime resolves them via Gradle's mirror/cache
+// instead of downloading directly from maven.minecraftforge.net. Each coordinate gets its own
+// non-transitive configuration so distinct versions of installertools are not collapsed.
+val legacyNfrtExternalTools = when (scVersion("minecraft.version")) {
+    "1.18.2" -> listOf(
+        "net.minecraftforge:installertools:1.2.0:fatjar@jar",
+        "net.minecraftforge:installertools:1.2.10:fatjar@jar",
+        "net.minecraftforge:mergetool:1.1.3:fatjar@jar",
+        "net.minecraftforge:ForgeAutoRenamingTool:0.1.17:all@jar",
+    )
+    "1.19.4" -> listOf(
+        "net.minecraftforge:installertools:1.2.0:fatjar@jar",
+        "net.minecraftforge:installertools:1.3.0:fatjar@jar",
+        "net.minecraftforge:mergetool:1.1.5:fatjar@jar",
+        "net.minecraftforge:ForgeAutoRenamingTool:0.1.22:all@jar",
+    )
+    "1.20.1" -> listOf(
+        "net.minecraftforge:installertools:1.2.0:fatjar@jar",
+        "net.minecraftforge:installertools:1.3.2:fatjar@jar",
+        "net.minecraftforge:ForgeAutoRenamingTool:1.0.2:all@jar",
+    )
+    else -> emptyList()
+}
+val legacyNfrtToolConfigs = legacyNfrtExternalTools.mapIndexed { idx, coord ->
+    configurations.create("legacyNfrtExternalTool$idx") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+        isTransitive = false
+        dependencies.add(project.dependencies.create(coord))
+    }
+}
+tasks.withType<net.neoforged.nfrtgradle.NeoFormRuntimeTask>().configureEach {
+    legacyNfrtToolConfigs.forEach { addArtifactsToManifest(it) }
 }

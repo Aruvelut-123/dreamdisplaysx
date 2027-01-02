@@ -1,7 +1,7 @@
 plugins {
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.serialization-conventions")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.serialization-conventions")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.platformweaver)
 }
 
@@ -18,11 +18,11 @@ val generatePluginVersion by tasks.registering {
     inputs.property("version", versionValue)
     outputs.dir(outputDir)
     doLast {
-        val file = outputDir.get().file("com/dreamdisplayx/platform/proxy/velocity/PluginVersion.kt").asFile
+        val file = outputDir.get().file("com/dreamdisplaysx/platform/proxy/velocity/PluginVersion.kt").asFile
         file.parentFile.mkdirs()
         file.writeText(
             """
-            package com.dreamdisplayx.platform.proxy.velocity
+            package com.dreamdisplaysx.platform.proxy.velocity
 
             internal const val PLUGIN_VERSION = "$versionValue"
 
@@ -71,8 +71,8 @@ tasks.jar {
 }
 
 tasks.shadowJar {
-    archiveBaseName.set("dreamdisplayx-velocity")
-    val prefix = "com.dreamdisplayx.libs"
+    archiveBaseName.set("dreamdisplaysx-velocity")
+    val prefix = "com.dreamdisplaysx.libs"
     listOf(
         "kotlin",
         "kotlinx.serialization",

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "dreamdisplayx",
+  "id": "dreamdisplaysx",
   "name": "Dream DisplaysX",
   "version": "${version}",
   "license": "LGPL-3.0",
@@ -14,20 +14,20 @@
   ],
   "entrypoints": {
     "client": [
-      "com.dreamdisplayx.platform.client.Client"
+      "com.dreamdisplaysx.platform.client.Client"
     ],
     "main": [
-      "com.dreamdisplayx.platform.server.Server"
+      "com.dreamdisplaysx.platform.server.Server"
     ],
     "modmenu": [
-      "com.dreamdisplayx.platform.client.ModMenuIntegration"
+      "com.dreamdisplaysx.platform.client.ModMenuIntegration"
     ]
   },
   "mixins": [
-    "dreamdisplayx.mixins.json",
-    "dreamdisplayx.server.mixins.json"
+    "dreamdisplaysx.mixins.json",
+    "dreamdisplaysx.server.mixins.json"
   ],
-  "accessWidener": "dreamdisplayx.classtweaker",
+  "accessWidener": "dreamdisplaysx.classtweaker",
   "depends": {
     "fabricloader": ">=0.19",
     "fabric-api": "*",
@@ -46,5 +46,5 @@
       ]
     }
   },
-  "icon": "assets/dreamdisplayx/icon.png"
+  "icon": "assets/dreamdisplaysx/icon.png"
 }

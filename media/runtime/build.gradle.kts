@@ -1,5 +1,5 @@
 plugins {
-    id("dreamdisplayx.kotlin-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
 }
 
 dependencies {

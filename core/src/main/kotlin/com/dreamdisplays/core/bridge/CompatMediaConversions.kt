@@ -9,16 +9,16 @@ import com.dreamdisplays.api.media.source.ResolvedMedia as CompatResolvedMedia
 import com.dreamdisplays.api.media.stream.MediaStream as CompatStream
 import com.dreamdisplays.api.media.stream.MediaStreamType as CompatStreamType
 import com.dreamdisplays.api.media.stream.SubtitleTrack as CompatSubtitle
-import com.dreamdisplayx.api.media.search.model.MediaSearchPage as XSearchPage
-import com.dreamdisplayx.api.media.search.model.MediaSearchResult as XSearchResult
-import com.dreamdisplayx.api.media.search.model.SortOrder as XSortOrder
-import com.dreamdisplayx.api.media.source.model.MediaMetadata as XMetadata
-import com.dreamdisplayx.api.media.source.model.MediaPlatform as XMediaPlatform
-import com.dreamdisplayx.api.media.source.model.MediaSource as XMediaSource
-import com.dreamdisplayx.api.media.source.model.ResolvedMedia as XResolvedMedia
-import com.dreamdisplayx.api.media.source.model.SubtitleTrack as XSubtitle
-import com.dreamdisplayx.api.media.stream.model.MediaStream as XStream
-import com.dreamdisplayx.api.media.stream.model.MediaStreamType as XStreamType
+import com.dreamdisplaysx.api.media.search.model.MediaSearchPage as XSearchPage
+import com.dreamdisplaysx.api.media.search.model.MediaSearchResult as XSearchResult
+import com.dreamdisplaysx.api.media.search.model.SortOrder as XSortOrder
+import com.dreamdisplaysx.api.media.source.model.MediaMetadata as XMetadata
+import com.dreamdisplaysx.api.media.source.model.MediaPlatform as XMediaPlatform
+import com.dreamdisplaysx.api.media.source.model.MediaSource as XMediaSource
+import com.dreamdisplaysx.api.media.source.model.ResolvedMedia as XResolvedMedia
+import com.dreamdisplaysx.api.media.source.model.SubtitleTrack as XSubtitle
+import com.dreamdisplaysx.api.media.stream.model.MediaStream as XStream
+import com.dreamdisplaysx.api.media.stream.model.MediaStreamType as XStreamType
 
 /**
  * Conversions for the media types an addon can see through the compatible API.
@@ -230,10 +230,10 @@ internal fun CompatMediaSource.toFork(): XMediaSource = when (this) {
     is CompatMediaSource.DirectStream -> XMediaSource.DirectStream(streamUrl, kind.toFork())
 }
 
-private fun com.dreamdisplayx.api.media.source.model.CustomMediaKind.toCompat():
+private fun com.dreamdisplaysx.api.media.source.model.CustomMediaKind.toCompat():
     com.dreamdisplays.api.media.source.CustomMediaKind =
     com.dreamdisplays.api.media.source.CustomMediaKind.valueOf(name)
 
 private fun com.dreamdisplays.api.media.source.CustomMediaKind.toFork():
-    com.dreamdisplayx.api.media.source.model.CustomMediaKind =
-    com.dreamdisplayx.api.media.source.model.CustomMediaKind.valueOf(name)
+    com.dreamdisplaysx.api.media.source.model.CustomMediaKind =
+    com.dreamdisplaysx.api.media.source.model.CustomMediaKind.valueOf(name)

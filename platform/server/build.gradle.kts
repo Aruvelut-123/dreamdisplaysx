@@ -4,9 +4,9 @@ import support.stonecutter.VersionsJson
 import org.gradle.kotlin.dsl.support.serviceOf
 
 plugins {
-    id("dreamdisplayx.kotlin-conventions")
-    id("dreamdisplayx.serialization-conventions")
-    id("dreamdisplayx.shadow-conventions")
+    id("dreamdisplaysx.kotlin-conventions")
+    id("dreamdisplaysx.serialization-conventions")
+    id("dreamdisplaysx.shadow-conventions")
     alias(libs.plugins.paperweight)
     alias(libs.plugins.platformweaver)
 }
@@ -27,8 +27,8 @@ val isStandalonePaper = scVersions.getOrNull("paper.standalone") == "true"
 val legacyPaperVersions = VersionsJson.load(rootProject.file("versions.json")).let { json ->
     json.allVersions.filter { json.propertiesFor(it)["paper.standalone"] == "true" }
 }
-val legacyPackage = "com.dreamdisplayx.platform.v1_20_1.server"
-fun legacyPaperJar(version: String) = layout.projectDirectory.file("build/$version/legacyPaper/dreamdisplayx-paper-legacy.jar")
+val legacyPackage = "com.dreamdisplaysx.platform.v1_20_1.server"
+fun legacyPaperJar(version: String) = layout.projectDirectory.file("build/$version/legacyPaper/dreamdisplaysx-paper-legacy.jar")
 
 fun fancyModLoaderVersion(neoForgeVersion: String): String = when (neoForgeVersion) {
     "21.1.233" -> "4.0.42"
@@ -81,12 +81,14 @@ if (activeStonecutterVersion == paperPinVersion) {
             group = "build"
             description = "Builds the $legacyVersion Paper classes bundled into the Paper jar."
             val versionsJsonFile = rootProject.file("versions.json")
-            val gradlewPath = rootProject.file("gradlew").absolutePath
+            val isWindows = System.getProperty("os.name").lowercase().contains("win")
+            val gradlewPath = rootProject.file(if (isWindows) "gradlew.bat" else "gradlew").absolutePath
             val rootDir = rootProject.projectDir
             val pinVersion = paperPinVersion
             outputs.file(legacyPaperJar(legacyVersion))
             outputs.upToDateWhen { false }
             doLast {
+                val taskLogger = this.logger
                 val originalText = versionsJsonFile.readText()
                 val legacyText = originalText.replaceFirst("\"active\": \"$pinVersion\"", "\"active\": \"$legacyVersion\"")
                 check(legacyText != originalText) {
@@ -94,12 +96,19 @@ if (activeStonecutterVersion == paperPinVersion) {
                 }
                 versionsJsonFile.writeText(legacyText)
                 try {
-                    val exitCode = ProcessBuilder(gradlewPath, ":platform:server:reobfJar")
+                    val process = ProcessBuilder(
+                        gradlewPath,
+                        ":platform:server:reobfJar",
+                        "--no-daemon",
+                        "-Ddreamdisplaysx.skipForge=true",
+                    )
                         .directory(rootDir)
-                        .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                        .redirectError(ProcessBuilder.Redirect.INHERIT)
+                        .redirectErrorStream(true)
                         .start()
-                        .waitFor()
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { taskLogger.lifecycle(it) }
+                    }
+                    val exitCode = process.waitFor()
                     check(exitCode == 0) { "Nested Gradle build for the $legacyVersion Paper classes failed with exit code $exitCode." }
                 } finally {
                     versionsJsonFile.writeText(originalText)
@@ -136,6 +145,7 @@ if (activeStonecutterVersion == paperPinVersion) {
         val pinVersion = paperPinVersion
         val currentVersion = activeStonecutterVersion
         doLast {
+            val taskLogger = this.logger
             val originalText = versionsJsonFile.readText()
             val pinnedText = originalText.replaceFirst(
                 "\"active\": \"$currentVersion\"",
@@ -146,12 +156,14 @@ if (activeStonecutterVersion == paperPinVersion) {
             }
             versionsJsonFile.writeText(pinnedText)
             try {
-                val exitCode = ProcessBuilder(gradlewPath, ":platform:server:shadowJar")
+                val process = ProcessBuilder(gradlewPath, ":platform:server:shadowJar", "--no-daemon")
                     .directory(rootDir)
-                    .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .redirectErrorStream(true)
                     .start()
-                    .waitFor()
+                process.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { taskLogger.lifecycle(it) }
+                }
+                val exitCode = process.waitFor()
                 check(exitCode == 0) { "Nested Gradle build for the pinned Paper jar failed with exit code $exitCode." }
             } finally {
                 versionsJsonFile.writeText(originalText)
@@ -245,11 +257,11 @@ dependencies {
 
 sourceSets.main {
     resources.srcDir(project(":platform:resources").file("src/main/resources"))
-    resources.exclude("assets/dreamdisplayx/lang/client/**")
+    resources.exclude("assets/dreamdisplaysx/lang/client/**")
 }
 
 tasks.processResources {
-    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplayx/lang/server/config.toml"))
+    from(project(":platform:resources").file("src/main/resources/assets/dreamdisplaysx/lang/server/config.toml"))
     val projectVersion = version.toString()
     val props = mapOf(
         "version" to projectVersion,
@@ -293,13 +305,13 @@ tasks.jar {
 }
 
 tasks.shadowJar {
-    archiveBaseName.set("dreamdisplayx-paper")
+    archiveBaseName.set("dreamdisplaysx-paper")
     archiveVersion.set(rootProject.version.toString())
     if (isStandalonePaper) {
         // Mojang-named and only an intermediate: its reobfuscated copy (reobfJar below) is what gets bundled
         archiveClassifier.set("dev")
         destinationDirectory.set(layout.buildDirectory.dir("devlibs"))
-        relocate("com.dreamdisplayx.platform.server", legacyPackage)
+        relocate("com.dreamdisplaysx.platform.server", legacyPackage)
     } else {
         manifest {
             attributes(
@@ -311,7 +323,7 @@ tasks.shadowJar {
         exclude(dependency("org.jetbrains.kotlin:kotlin-reflect"))
         exclude(dependency("org.checkerframework:checker-qual"))
     }
-    val prefix = "com.dreamdisplayx.libs"
+    val prefix = "com.dreamdisplaysx.libs"
     listOf(
         "org.bstats",
         "org.tomlj",

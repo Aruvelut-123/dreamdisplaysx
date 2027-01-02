@@ -2,7 +2,7 @@
 [![许可证](https://img.shields.io/github/license/Aruvelut-123/dreamdisplaysx)](https://github.com/Aruvelut-123/dreamdisplaysx/blob/main/LICENSE)
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplayx/icon.png" alt="Dream DisplaysX" width="180">
+  <img src="https://raw.githubusercontent.com/Aruvelut-123/dreamdisplaysx/main/platform/resources/src/main/resources/assets/dreamdisplaysx/icon.png" alt="Dream DisplaysX" width="180">
 </div>
 
 # 在 Minecraft 中播放视频
@@ -66,11 +66,11 @@ Paper 是跨版本单插件，一个 jar 覆盖 1.21.1 – 26.3；Velocity 与 B
 
 从[最新版本](https://github.com/Aruvelut-123/dreamdisplaysx/releases/latest)下载与加载器和 Minecraft 版本对应的 jar：
 
-- `dreamdisplayx-fabric-<mc>-<version>.jar` — Fabric / Quilt 客户端或服务器
-- `dreamdisplayx-forge-<mc>-<version>.jar` — Forge 客户端或服务器（1.18.2 – 1.20.1）
-- `dreamdisplayx-neoforge-<mc>-<version>.jar` — NeoForge 客户端或服务器（1.21.1+）
-- `dreamdisplayx-paper-<version>.jar` — Paper 插件
-- `dreamdisplayx-velocity-<version>.jar` / `dreamdisplayx-bungeecord-<version>.jar` — 代理插件
+- `dreamdisplaysx-fabric-<mc>-<version>.jar` — Fabric / Quilt 客户端或服务器
+- `dreamdisplaysx-forge-<mc>-<version>.jar` — Forge 客户端或服务器（1.18.2 – 1.20.1）
+- `dreamdisplaysx-neoforge-<mc>-<version>.jar` — NeoForge 客户端或服务器（1.21.1+）
+- `dreamdisplaysx-paper-<version>.jar` — Paper 插件
+- `dreamdisplaysx-velocity-<version>.jar` / `dreamdisplaysx-bungeecord-<version>.jar` — 代理插件
 
 客户端把 jar 放进 `mods` 文件夹，服务器安装匹配的 mod 或插件即可。
 
@@ -89,7 +89,7 @@ Paper 是跨版本单插件，一个 jar 覆盖 1.21.1 – 26.3；Velocity 与 B
 
 - Bilibili 扫码登录、全局凭据同步与广播，附 VIP 标识、搜索和弹幕
 - RTMP / RTMPS / SRT 推流输入
-- libvlc 播放引擎（JNA 调用原生库，视频与音频独立时钟）
+- FFmpeg 播放引擎（原生解封装、解码、音频与主时钟）
 - Fabric / Forge / NeoForge / Paper / Velocity / BungeeCord 全平台构建
 - 快捷键接入 Minecraft 原生「选项 → 控制」，玩家可自行改键（默认未绑定）
 
@@ -113,9 +113,59 @@ Paper 是跨版本单插件，一个 jar 覆盖 1.21.1 – 26.3；Velocity 与 B
 # Android（PojavLauncher / FCL / Zalith）
 
 - 支持 ARM64 和 x86_64 启动器，音频走 OpenSL ES
-- 默认 libvlc 软件 `avcodec` 解码；可用 `-Ddreamdisplayx.hwDecode=<module>` 启用启动器的 MediaCodec 桥接
+- 默认 FFmpeg 解码；可用 `-Ddreamdisplaysx.hwDecode=<module>` 指定解码后端
 - MobileGlues 会自动限制解码线程数并绕开可能黑帧的直接 PBO 上传
 - 字幕与弹幕在提供 Cacio/AWT 的启动器上加载系统 CJK 字体，缺少 AWT 时安全降级
+
+# 播放引擎：FFmpeg
+
+播放引擎已经完全切到 FFmpeg：解封装、解码、帧发布、音频输出和主时钟全部由
+`FfmpegSession` 承担，不再有 libvlc 的进程内实例。
+
+## 为什么换掉 libvlc
+
+- **可控性**：libvlc 把解封装、解码、渲染、音频时钟全部封装在自己的 `libvlc_media_player` 里，
+  我们能调的只有少量选项。出现「音画不同步」「音量漂移」「DASH 分片被当成流结束」这类问题时，
+  只能靠日志反推它的内部状态。
+- **体积与依赖**：libvlc 需要为每个平台准备一整套原生运行时（含插件目录），
+  Android 上还要额外处理 `libc++` SONAME 冲突、JNI `JNI_OnLoad` 崩溃、`AudioTrack` 数量上限等
+  平台特有陷阱。FFmpeg 的 JavaCPP 绑定是单一 artifact，按平台自动解压。
+- **可测试性**：解封装与解码是纯数据流，可以脱离播放器单独验证；libvlc 的行为只能整机实测。
+
+## 实现要点
+
+### 会话契约
+
+`PlaybackSession` 定义了播放器需要的全部生命周期：启动、跳转、画质切换、挂起\/恢复、帧发布、
+音频控制、销毁。`MediaPlayer` 持有的是这个接口而不是具体类，调用点也不必靠类型判断后端。
+
+### 解封装
+
+`FfmpegDemuxer` 用 `avformat_open_input` → `avformat_find_stream_info` → `av_read_frame` 读取压缩包，
+自动跳过并释放音频\/字幕包。`Referer` \/ `User-Agent` 通过 `av_dict_set` 传入，
+Bilibili 等 CDN 的防盗链因此可用；码流的 `extradata`（H.264 的 SPS\/PPS、H.265 的 VPS\/SPS\/PPS）
+会暴露出来，因为 MediaCodec 需要在配置阶段就拿到参数集。
+
+### 解码
+
+`AndroidMediaCodecHwSolver` 以 `ndk_codec=1` 走 FFmpeg 的 mediacodec **NDK** 后端，
+**不引用任何 `android.*` 类**，因此在 Pojav \/ Zalith 这类「桌面 OpenJDK、没有 android.jar」的
+隔离 JVM 上也能加载。
+
+两个必须注意的实现细节：
+
+- **硬解帧不是像素**。mediacodec 解码器输出 `AV_PIX_FMT_MEDIACODEC`，其 `data(0)` 是一个不透明的
+  GPU surface 句柄；直接按平面读取会崩溃或花屏。必须先经 `av_hwframe_transfer_data` 拷回系统内存。
+- **输出打包 BGRA**。取回 YUV 帧后用 `sws_scale` 一次性完成色彩空间转换与平面打包，
+  接入既有的 `FramePixelFormat.BGRA32` 上传路径。
+  不走 GPU-YUV 三平面路径，因为该路径（`DisplayYuvRenderTypes.active`）在 Sodium 环境下会黑屏，
+  已被永久关闭。
+
+### 音频
+
+`FfmpegAudioDecoder` → `FfmpegAudioOutput`（Android 走 `AudioTrack`，桌面走 `SourceDataLine`）。
+DASH 那种「视频 URL + 音频 URL」分离的源会再开一个纯音频 `FfmpegDemuxer`。
+音频输出同时是主时钟——它是连续流，比挂钟稳。
 
 # 从源码构建
 
@@ -125,7 +175,12 @@ cd dreamdisplaysx
 ./gradlew :platform:client:fabric:build :platform:client:neoforge:build
 ```
 
-项目使用 [Stonecutter](https://github.com/kikugie/stonecutter) 构建多版本，版本属性在 `versions.json`，当前版本在 `versions/active.txt`。libvlc 与 SQLite 原生文件由 CI 构建，首次启动时下载到 `./dreamdisplayx/natives/<os>/<arch>/`，不打包进 jar。
+项目使用 [Stonecutter](https://github.com/kikugie/stonecutter) 构建多版本，版本属性在 `versions.json`，当前版本在 `versions/active.txt`。FFmpeg 与 SQLite 原生文件由 CI 构建，首次启动时下载到 `./dreamdisplaysx/natives/<os>/<arch>/`，不打包进 jar。
+
+# 日志
+
+- FFmpeg 原生日志（avformat / avcodec / swscale / swresample）在 `<gameDir>/logs/ffmpeg.log`，与 `latest.log` 同级；默认记录 warning 及以上，`-Ddreamdisplaysx.verboseFfmpeg=true` 打开 info 级别
+- 上一轮的 `ffmpeg.log` 会在启动时压缩成带时间戳的 `.gz`，最多保留 10 份
 
 # 免责声明
 
@@ -134,4 +189,3 @@ Dream DisplaysX 与原 Dream Displays 项目及 Mojang Studios 没有隶属关�
 # 致谢
 
 - **[Dream Displays](https://github.com/arnodoelinger/dreamdisplays)** — 本分支基于的上游项目
-- **[VideoPlayer-Library](https://github.com/squi2rel/VideoPlayer-Library)** — libvlc 原生构建和打包参考
