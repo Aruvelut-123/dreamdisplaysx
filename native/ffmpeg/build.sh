@@ -141,6 +141,7 @@ build_mbedtls() {
   cmake -S "$mbedtls_src" -B "$mbedtls_build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DMBEDTLS_FATAL_WARNINGS=OFF \
     -DENABLE_PROGRAMS=OFF \
     -DENABLE_TESTING=OFF \
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
@@ -198,6 +199,20 @@ EOF
     ;;
 
   macos-x86_64|macos-aarch64)
+    # Keep deployment target at macOS 11.0 (first Apple Silicon release) even when
+    # built on newer runners (e.g. macos-26), so users on macOS 11-15 can load it.
+    MACOS_MIN_FLAG="-mmacosx-version-min=11.0"
+    MACOS_EXTRA_CFLAGS="$MACOS_MIN_FLAG"
+    MACOS_EXTRA_LDFLAGS="$MACOS_MIN_FLAG"
+    if [[ "$PLATFORM" == "macos-aarch64" && "$(uname -m)" != "arm64" ]]; then
+      MACOS_EXTRA_CFLAGS="-arch arm64 $MACOS_MIN_FLAG"
+      MACOS_EXTRA_LDFLAGS="-arch arm64 $MACOS_MIN_FLAG"
+      CONFIGURE_FLAGS+=(
+        --enable-cross-compile
+        --cc="clang -arch arm64"
+        --cxx="clang++ -arch arm64"
+      )
+    fi
     CONFIGURE_FLAGS+=(
       --target-os=darwin
       --arch="$TARGET_ARCH"
@@ -214,10 +229,9 @@ EOF
       --disable-lzma
       --disable-bzlib
       --disable-sdl2
+      --extra-cflags="$MACOS_EXTRA_CFLAGS"
+      --extra-ldflags="$MACOS_EXTRA_LDFLAGS"
     )
-    if [[ "$PLATFORM" == "macos-aarch64" && "$(uname -m)" != "arm64" ]]; then
-      CONFIGURE_FLAGS+=(--cross-prefix="${HOST_TRIPLE}-")
-    fi
     ;;
  
   windows-x86|windows-x86_64|windows-aarch64)

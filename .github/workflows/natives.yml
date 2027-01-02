@@ -49,9 +49,9 @@ jobs:
           - { platform: linux-aarch64,  key: linux-aarch64,  runner: ubuntu-latest,   msystem: '',         ndk: false }
           # macOS x86_64 (native on Intel runner)
           - { platform: macos-x86_64,   key: macos-x64,      runner: macos-15-intel,  msystem: '',         ndk: false }
-          # macOS ARM64 (native; macos-14 is not offered in this org's runner set,
-          # so the default arm64 image is used)
-          - { platform: macos-aarch64,  key: macos-aarch64,  runner: macos-15,        msystem: '',         ndk: false }
+          # macOS ARM64 (native; macos-14 is retired and macos-15 arm64 capacity is
+          # heavily throttled, so track the active Apple Silicon pool via macos-latest)
+          - { platform: macos-aarch64,  key: macos-aarch64,  runner: macos-latest,    msystem: '',         ndk: false }
           # Windows x86 (32-bit)
           - { platform: windows-x86,    key: windows-x86,    runner: windows-latest,  msystem: MINGW32,    ndk: false }
           # Windows x86_64 (native on Windows runner with MSYS2/mingw-w64)
