@@ -153,7 +153,12 @@ internal class AndroidMediaCodecHwSolver(
     private var sws: SwsContext? = null
     private var swsW = 0
     private var swsH = 0
+    private var swsDstW = 0
+    private var swsDstH = 0
     private var swsSrcFmt = -1
+    private var swsColorspace = -1
+    private var swsColorRange = -1
+    private var loggedFirstFrame = false
 
     /** 是否已成功打开。 */
     val isOpen: Boolean get() = opened.get()
@@ -245,8 +250,6 @@ internal class AndroidMediaCodecHwSolver(
                 // 桌面硬解不认这个选项，传了只会被忽略或触发初始化失败，故限定在 mediacodec 档。
                 avutil.av_dict_set(opts, "ndk_codec", "1", 0)
             }
-            // 低延迟：直播/短片段优先出帧，牺牲一点吞吐。软硬解都适用。
-            avutil.av_dict_set(opts, "low_delay", "1", 0)
 
             val rc = avcodec.avcodec_open2(c, codec, opts)
             // 未被识别的键会留在字典里；无论成败统一释放。
@@ -272,6 +275,14 @@ internal class AndroidMediaCodecHwSolver(
             srcStrides = IntPointer(4)
             dstDataPtrs = PointerPointer<BytePointer>(4)
             dstStrides = IntPointer(4)
+            swsW = 0
+            swsH = 0
+            swsDstW = 0
+            swsDstH = 0
+            swsSrcFmt = -1
+            swsColorspace = -1
+            swsColorRange = -1
+            loggedFirstFrame = false
             outBuffer = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
             opened.set(true)
             logger.info(
@@ -325,7 +336,139 @@ internal class AndroidMediaCodecHwSolver(
     }
 
     /**
-     * 送一个压缩包并尝试取一帧。
+     * Feeds one compressed packet into the decoder without dropping it on `AVERROR(EAGAIN)`,
+     * draining every ready output frame through [onFrame].
+     *
+     * When [targetWidth] and [targetHeight] are both positive, `sws_scale` scales directly
+     * into the destination size with bilinear filtering so Kotlin never has to upscale frames.
+     */
+    fun decodePacket(
+        data: ByteBuffer,
+        size: Int,
+        ptsMicros: Long = AV_NOPTS_VALUE,
+        targetWidth: Int = 0,
+        targetHeight: Int = 0,
+        isAborted: () -> Boolean = { false },
+        onFrame: (framePtsMicros: Long) -> Unit,
+    ): Result {
+        val c = ctx
+        val p = packet
+        val f = frame
+        if (!opened.get() || c == null || p == null || f == null || outBuffer == null) {
+            return Result.NOT_OPEN
+        }
+        if (size <= 0) return Result.NEED_MORE_INPUT
+        var produced = 0
+        return try {
+            avcodec.av_packet_unref(p)
+            val nrc = avcodec.av_new_packet(p, size)
+            if (nrc < 0) {
+                lastError = "av_new_packet($size) failed: ${ffErr(nrc)}"
+                return Result.ERROR
+            }
+            val dstPtr: BytePointer = p.data()
+            dstPtr.put(copySource(data, size), 0, size)
+            p.pts(ptsMicros)
+            p.dts(AV_NOPTS_VALUE)
+
+            val outcome = FfmpegDecodeDriver.feedAndDrain(
+                eagain = avutil.AVERROR_EAGAIN(),
+                eof = avutil.AVERROR_EOF(),
+                isFlush = false,
+                isAborted = isAborted,
+                sendPacket = { avcodec.avcodec_send_packet(c, p) },
+                receiveFrame = { avcodec.avcodec_receive_frame(c, f) },
+                onFrame = {
+                    val framePts = f.pts()
+                    lastFramePtsMicros = framePts
+                    val ok = try {
+                        convertFrameToBgra(f, targetWidth, targetHeight)
+                    } finally {
+                        avutil.av_frame_unref(f)
+                    }
+                    if (!ok) {
+                        false
+                    } else {
+                        produced++
+                        onFrame(framePts)
+                        true
+                    }
+                },
+                onSendError = { lastError = "avcodec_send_packet failed: ${ffErr(it)}" },
+                onReceiveError = { lastError = "avcodec_receive_frame failed: ${ffErr(it)}" },
+            )
+            when (outcome) {
+                FfmpegDecodeDriver.Outcome.EOF -> Result.EOF
+                FfmpegDecodeDriver.Outcome.ERROR -> Result.ERROR
+                FfmpegDecodeDriver.Outcome.CONTINUE ->
+                    if (produced > 0) Result.FRAME_READY else Result.NEED_MORE_INPUT
+            }
+        } catch (t: Throwable) {
+            lastError = "decodePacket threw ${t::class.simpleName}: ${t.message}"
+            logger.error("decodePacket failed: ${t.message}")
+            Result.ERROR
+        } finally {
+            avcodec.av_packet_unref(p)
+        }
+    }
+
+    /**
+     * Flushes all remaining buffered frames out of the decoder at demuxer EOF.
+     */
+    fun drain(
+        targetWidth: Int = 0,
+        targetHeight: Int = 0,
+        isAborted: () -> Boolean = { false },
+        onFrame: (framePtsMicros: Long) -> Unit,
+    ): Result {
+        val c = ctx
+        val f = frame
+        if (!opened.get() || c == null || f == null || outBuffer == null) {
+            return Result.NOT_OPEN
+        }
+        var produced = 0
+        return try {
+            val outcome = FfmpegDecodeDriver.feedAndDrain(
+                eagain = avutil.AVERROR_EAGAIN(),
+                eof = avutil.AVERROR_EOF(),
+                isFlush = true,
+                isAborted = isAborted,
+                sendPacket = { avcodec.avcodec_send_packet(c, null as AVPacket?) },
+                receiveFrame = { avcodec.avcodec_receive_frame(c, f) },
+                onFrame = {
+                    val framePts = f.pts()
+                    lastFramePtsMicros = framePts
+                    val ok = try {
+                        convertFrameToBgra(f, targetWidth, targetHeight)
+                    } finally {
+                        avutil.av_frame_unref(f)
+                    }
+                    if (!ok) {
+                        false
+                    } else {
+                        produced++
+                        onFrame(framePts)
+                        true
+                    }
+                },
+                onSendError = { lastError = "avcodec_send_packet(flush) failed: ${ffErr(it)}" },
+                onReceiveError = { lastError = "avcodec_receive_frame(flush) failed: ${ffErr(it)}" },
+            )
+            when (outcome) {
+                FfmpegDecodeDriver.Outcome.EOF -> Result.EOF
+                FfmpegDecodeDriver.Outcome.ERROR -> Result.ERROR
+                FfmpegDecodeDriver.Outcome.CONTINUE ->
+                    if (produced > 0) Result.FRAME_READY else Result.EOF
+            }
+        } catch (t: Throwable) {
+            lastError = "drain threw ${t::class.simpleName}: ${t.message}"
+            logger.error("drain failed: ${t.message}")
+            Result.ERROR
+        }
+    }
+
+    /**
+     * 送一个压缩包并尝试取一帧（供缩略图提取等单帧调用方使用）。
      *
      * @param data 压缩数据（Annex-B 或 AVCC，与 [open] 的 extradata 约定一致）
      * @param size 有效字节数
@@ -339,6 +482,8 @@ internal class AndroidMediaCodecHwSolver(
             return Result.NOT_OPEN
         }
         if (size <= 0) return Result.NEED_MORE_INPUT
+        val eagain = avutil.AVERROR_EAGAIN()
+        val eof = avutil.AVERROR_EOF()
         return try {
             // FFmpeg 的比特流读取器（H.264/H.265 的 NAL 解析、CABAC 等）会**越过数据末尾
             // 最多 AV_INPUT_BUFFER_PADDING_SIZE 字节**做无分支快速读取。输入缓冲必须预留这段
@@ -357,12 +502,43 @@ internal class AndroidMediaCodecHwSolver(
             dstPtr.put(copySource(data, size), 0, size)
 
             p.pts(ptsMicros)
-            p.dts(ptsMicros)
+            p.dts(AV_NOPTS_VALUE)
 
-            val src = avcodec.avcodec_send_packet(c, p)
-            if (src < 0 && src != avutil.AVERROR_EAGAIN() && src != avutil.AVERROR_EOF()) {
-                lastError = "avcodec_send_packet failed: ${ffErr(src)}"
-                return Result.ERROR
+            var sent = false
+            var cycles = 0
+            while (!sent) {
+                if (++cycles > FfmpegDecodeDriver.MAX_CYCLES_PER_PACKET) {
+                    lastError = "avcodec_send_packet failed: ${ffErr(eagain)}"
+                    return Result.ERROR
+                }
+                val src = avcodec.avcodec_send_packet(c, p)
+                when {
+                    src == 0 || src == eof -> sent = true
+                    src == eagain -> {
+                        val rrc = avcodec.avcodec_receive_frame(c, f)
+                        when {
+                            rrc == 0 -> {
+                                lastFramePtsMicros = f.pts()
+                                val ok = try {
+                                    convertFrameToBgra(f)
+                                } finally {
+                                    avutil.av_frame_unref(f)
+                                }
+                                return if (ok) Result.FRAME_READY else Result.ERROR
+                            }
+                            rrc == eof -> return Result.EOF
+                            rrc == eagain -> if (!FfmpegDecodeDriver.defaultSleep()) return Result.NEED_MORE_INPUT
+                            else -> {
+                                lastError = "avcodec_receive_frame failed: ${ffErr(rrc)}"
+                                return Result.ERROR
+                            }
+                        }
+                    }
+                    else -> {
+                        lastError = "avcodec_send_packet failed: ${ffErr(src)}"
+                        return Result.ERROR
+                    }
+                }
             }
 
             val rrc = avcodec.avcodec_receive_frame(c, f)
@@ -373,16 +549,15 @@ internal class AndroidMediaCodecHwSolver(
                     lastFramePtsMicros = f.pts()
                     // 硬解帧是 AV_PIX_FMT_MEDIACODEC：data(0) 是 GPU surface 句柄，不是像素，
                     // 必须先拷回系统内存再转色彩空间。
-                    if (convertFrameToBgra(f)) {
+                    val ok = try {
+                        convertFrameToBgra(f)
+                    } finally {
                         avutil.av_frame_unref(f)
-                        Result.FRAME_READY
-                    } else {
-                        avutil.av_frame_unref(f)
-                        Result.ERROR
                     }
+                    if (ok) Result.FRAME_READY else Result.ERROR
                 }
-                rrc == avutil.AVERROR_EAGAIN() -> Result.NEED_MORE_INPUT
-                rrc == avutil.AVERROR_EOF() -> Result.EOF
+                rrc == eagain -> Result.NEED_MORE_INPUT
+                rrc == eof -> Result.EOF
                 else -> {
                     lastError = "avcodec_receive_frame failed: ${ffErr(rrc)}"
                     Result.ERROR
@@ -392,6 +567,8 @@ internal class AndroidMediaCodecHwSolver(
             lastError = "decode threw ${t::class.simpleName}: ${t.message}"
             logger.error("decode failed: ${t.message}")
             Result.ERROR
+        } finally {
+            avcodec.av_packet_unref(p)
         }
     }
 
@@ -430,7 +607,7 @@ internal class AndroidMediaCodecHwSolver(
      * 之所以不走 GPU-YUV 三平面路径：`DisplayYuvRenderTypes.active` 在 Sodium 环境下
      * 会渲染黑屏，已被作者永久关闭，打包 BGRA 是当前唯一可靠的通路。
      */
-    private fun convertFrameToBgra(f: AVFrame): Boolean {
+    private fun convertFrameToBgra(f: AVFrame, targetWidth: Int = 0, targetHeight: Int = 0): Boolean {
         // 硬解帧必须经 hwframe transfer 拷回系统内存，拿到真正的像素后再转色彩空间。
         val src: AVFrame
         if (f.format() == avutil.AV_PIX_FMT_MEDIACODEC) {
@@ -455,10 +632,12 @@ internal class AndroidMediaCodecHwSolver(
             lastError = "decoded frame has invalid size ${w}x$h"
             return false
         }
-        frameWidth = w
-        frameHeight = h
+        val dstW = if (targetWidth > 0) targetWidth else w
+        val dstH = if (targetHeight > 0) targetHeight else h
+        frameWidth = dstW
+        frameHeight = dstH
 
-        val needed = w * h * 4
+        val needed = dstW * dstH * 4
         var out = outBuffer
         if (out == null || out.capacity() < needed) {
             out = ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
@@ -467,24 +646,46 @@ internal class AndroidMediaCodecHwSolver(
         out.clear()
         out.limit(needed)
 
-        // 分辨率或源像素格式变化时重建 sws 上下文（硬解器可能在首帧后报告真实尺寸）。
+        // 分辨率、目标尺寸、源像素格式或色彩属性变化时重建 sws 上下文。
         val srcFmt = src.format()
+        val cs = swsColorspaceFor(src.colorspace(), h)
+        val srcRange = if (src.color_range() == avutil.AVCOL_RANGE_JPEG) 1 else 0
         var scaler = sws
-        if (scaler == null || swsW != w || swsH != h || swsSrcFmt != srcFmt) {
+        if (scaler == null || swsW != w || swsH != h || swsDstW != dstW || swsDstH != dstH ||
+            swsSrcFmt != srcFmt || swsColorspace != cs || swsColorRange != srcRange
+        ) {
             scaler?.let { swscale.sws_freeContext(it) }
             scaler = swscale.sws_getContext(
                 w, h, srcFmt,
-                w, h, avutil.AV_PIX_FMT_BGRA,
+                dstW, dstH, avutil.AV_PIX_FMT_BGRA,
                 swscale.SWS_BILINEAR, null, null, null as DoubleArray?,
             )
             if (scaler == null) {
-                lastError = "sws_getContext failed for ${w}x$h fmt=$srcFmt"
+                lastError = "sws_getContext failed for ${w}x$h -> ${dstW}x$dstH fmt=$srcFmt"
                 return false
+            }
+            val coeffs = swscale.sws_getCoefficients(cs)
+            if (coeffs != null && !coeffs.isNull) {
+                swscale.sws_setColorspaceDetails(
+                    scaler, coeffs, srcRange, coeffs, 1, 0, 1 shl 16, 1 shl 16,
+                )
             }
             sws = scaler
             swsW = w
             swsH = h
+            swsDstW = dstW
+            swsDstH = dstH
             swsSrcFmt = srcFmt
+            swsColorspace = cs
+            swsColorRange = srcRange
+        }
+
+        if (!loggedFirstFrame) {
+            loggedFirstFrame = true
+            logger.info(
+                "FFmpeg first decoded frame: src={}x{} fmt={} cs={} range={} -> dst={}x{} (decoder={})",
+                w, h, srcFmt, cs, srcRange, dstW, dstH, decoderName,
+            )
         }
 
         // sws_scale 需要源/目的平面指针数组与行距数组。AVFrame 的 data/linesize 自带源侧信息，
@@ -499,7 +700,7 @@ internal class AndroidMediaCodecHwSolver(
         val dstStride = dstStrides ?: IntPointer(4).also { dstStrides = it }
         val dstPtr = BytePointer(out)
         dstData.put(0L, dstPtr)
-        dstStride.put(0L, w * 4)
+        dstStride.put(0L, dstW * 4)
         for (i in 1L until 4L) {
             dstData.put(i, null)
             dstStride.put(i, 0)
@@ -514,6 +715,15 @@ internal class AndroidMediaCodecHwSolver(
         out.position(0)
         out.limit(needed)
         return true
+    }
+
+    private fun swsColorspaceFor(avColorSpace: Int, height: Int): Int = when (avColorSpace) {
+        avutil.AVCOL_SPC_BT709 -> swscale.SWS_CS_ITU709
+        avutil.AVCOL_SPC_BT2020_NCL, avutil.AVCOL_SPC_BT2020_CL -> swscale.SWS_CS_BT2020
+        avutil.AVCOL_SPC_SMPTE170M, avutil.AVCOL_SPC_BT470BG -> swscale.SWS_CS_ITU601
+        avutil.AVCOL_SPC_FCC -> swscale.SWS_CS_FCC
+        avutil.AVCOL_SPC_SMPTE240M -> swscale.SWS_CS_SMPTE240M
+        else -> if (height >= 720) swscale.SWS_CS_ITU709 else swscale.SWS_CS_ITU601
     }
 
     /**
@@ -558,7 +768,12 @@ internal class AndroidMediaCodecHwSolver(
         sws = null
         swsW = 0
         swsH = 0
+        swsDstW = 0
+        swsDstH = 0
         swsSrcFmt = -1
+        swsColorspace = -1
+        swsColorRange = -1
+        loggedFirstFrame = false
         swFrame = null
         frame = null
         packet = null

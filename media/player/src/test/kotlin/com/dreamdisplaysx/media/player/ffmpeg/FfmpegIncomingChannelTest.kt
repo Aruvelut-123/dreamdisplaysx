@@ -4,7 +4,10 @@ import com.dreamdisplaysx.api.media.model.FramePixelFormat
 import com.dreamdisplaysx.api.media.player.FrameUploader
 import com.dreamdisplaysx.api.media.player.GpuTextureRef
 import com.dreamdisplaysx.api.media.player.RenderExecutor
+import com.dreamdisplaysx.api.media.stream.model.MediaStream
+import com.dreamdisplaysx.api.media.stream.model.MediaStreamType
 import com.dreamdisplaysx.media.player.pipeline.PlaybackClock
+import com.dreamdisplaysx.media.player.stream.ActiveStreams
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -39,9 +42,9 @@ internal class FfmpegIncomingChannelTest {
         override fun cleanup() = Unit
     }
 
-    private fun newSession(): FfmpegSession = FfmpegSession(
+    private fun newSession(clock: PlaybackClock = PlaybackClock()): FfmpegSession = FfmpegSession(
         debugLabel = "incoming-test",
-        clock = PlaybackClock(),
+        clock = clock,
         renderExecutor = RenderExecutor { it() },
         uploaderFactory = { noopUploader },
         useHwAccel = false,
@@ -117,6 +120,51 @@ internal class FfmpegIncomingChannelTest {
 
         session.repositionParked(0L)
         assertEquals(0L, session.parkedPositionNanos())
+
+        session.cleanup()
+    }
+
+    @Test
+    fun `beginSeek on a stopped session resets clock and returns false so loop restarts`() {
+        val clock = PlaybackClock()
+        clock.rebaseTo(45_000_000_000L)
+        val session = newSession(clock)
+        val dummyVideo = MediaStream(
+            url = "https://example.com/video.mp4",
+            type = MediaStreamType.VIDEO,
+            codec = "h264",
+            width = 852,
+            height = 480,
+            fps = 30.0,
+            bitrate = 1_000_000,
+            audioTrackName = null,
+            audioTrackLang = null,
+        )
+        val dummyAudio = MediaStream(
+            url = "https://example.com/audio.mp4",
+            type = MediaStreamType.AUDIO,
+            codec = "aac",
+            width = null,
+            height = null,
+            fps = null,
+            bitrate = 128_000,
+            audioTrackName = null,
+            audioTrackLang = null,
+        )
+        val streams = ActiveStreams(
+            availableVideo = listOf(dummyVideo),
+            availableAudio = listOf(dummyAudio),
+            currentVideo = dummyVideo,
+            currentAudio = dummyAudio,
+        )
+
+        assertFalse(session.isPlaying)
+        assertFalse(
+            session.beginSeek(streams, 0L, 480),
+            "beginSeek on a stopped/EOS session must return false so MediaPlayer calls startStreams",
+        )
+        assertEquals(0L, clock.originNanos)
+        assertFalse(clock.isRunning)
 
         session.cleanup()
     }

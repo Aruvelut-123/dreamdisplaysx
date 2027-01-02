@@ -1332,15 +1332,18 @@ class MediaPlayer(
         safeExecute {
             try {
                 val ss = streams
-                if (ss != null && !terminated.get() && !host.isPaused) {
+                if (ss != null && !terminated.get() && !host.isPaused && !pauseRequested.get()) {
                     endedAtEnd.set(false)
                     // beginSeek() restarts the existing native players in place. Rebase the
                     // software clock before doing that, otherwise every completed loop keeps the
                     // first session's origin and the position grows past the VOD duration.
                     clock.reset(0L)
                     val probedSs = probeStreamsForPlayback(ss)
-                    if (!sessionManager.beginSeek(probedSs, 0, lastQuality)) {
-                        startStreams(ss, 0)
+                    val restarted = sessionManager.isPlaying &&
+                        sessionManager.beginSeek(probedSs, 0L, lastQuality) &&
+                        sessionManager.isPlaying
+                    if (!restarted) {
+                        startStreams(ss, 0L)
                     }
                     events.onSeek(0L)
                 }

@@ -51,6 +51,15 @@ object CdnSpeedProbe {
     /** Budget for the startup pre-probe; runs on a background thread so it can afford to be slow. */
     private const val WARMUP_BUDGET_MS = 60_000L
 
+    /** Minimum cached throughput (MB/s × 1000) above which PCDN/extra hosts are skipped. */
+    private const val FAST_CACHE_THRESHOLD_KBPS = 1_000L
+
+    /** Maximum number of rewritten backup mirror URLs inserted ahead of API originals. */
+    private const val MAX_FALLBACK_MIRRORS = 3
+
+    /** Matches raw IPv4 hostnames returned by Bilibili PCDN nodes. */
+    private val RAW_IP_HOST_REGEX = Regex("""^(?:\d{1,3}\.){3}\d{1,3}$""")
+
     /** Cache of hostname → measured bandwidth (MB/s × 1000, higher = faster); -1 = failed. */
     private val hostScoreCache = ConcurrentHashMap<String, Long>()
 
@@ -152,10 +161,10 @@ object CdnSpeedProbe {
         if (templateUrl == null) return video to audio
 
         val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TOTAL_BUDGET_MS)
-        val candidateHosts = (BilibiliCdnMirror.entries.mapNotNull { it.host } + templateByHost.keys).distinct()
+        val knownMirrorHosts = BilibiliCdnMirror.entries.mapNotNull { it.host }.distinct()
         val scores = LinkedHashMap<String, Long>()
         var probed = false
-        for (host in candidateHosts) {
+        for (host in knownMirrorHosts) {
             if (isPenalized(host)) continue
             val cached = hostScoreCache[host]
             if (cached != null) {
@@ -170,28 +179,79 @@ object CdnSpeedProbe {
             if (score >= 0) scores[host] = score
         }
 
+        if (scores.values.none { it >= FAST_CACHE_THRESHOLD_KBPS }) {
+            for (host in templateByHost.keys) {
+                if (host in knownMirrorHosts || isPenalized(host)) continue
+                if (scores.isNotEmpty() && isPcdnHost(host)) continue
+                val cached = hostScoreCache[host]
+                if (cached != null) {
+                    if (cached >= 0) scores[host] = cached
+                    continue
+                }
+                if (System.nanoTime() > deadlineNanos) break
+                probed = true
+                val probeUrl = templateByHost[host] ?: replaceHost(templateUrl, host)
+                val score = probeBandwidth(host, probeUrl, deadlineNanos, authReferer)
+                hostScoreCache[host] = score
+                if (score >= 0) scores[host] = score
+            }
+        }
+
         if (scores.isEmpty()) {
             logger.info("CDN ranking: all hosts unreachable, using original order.")
             return video to audio
         }
 
-        val bestHost = scores.maxByOrNull { it.value }?.key ?: return video to audio
+        val orderedHosts = scores.entries.sortedByDescending { it.value }.map { it.key }
+        val bestHost = orderedHosts.firstOrNull() ?: return video to audio
+        val fallbackMirrors = selectFallbackMirrors(orderedHosts, bestHost)
         val detail = scores.entries.sortedByDescending { it.value }
             .joinToString(", ") { (h, s) -> "$h=${s / 1000.0}MB/s" }
         logger.info("CDN ranking (${if (probed) "probing" else "cached"}): $detail → selected $bestHost")
-        return rewriteToMirror(video, audio, candidateUrls, bestHost, authReferer)
+        return rewriteToMirror(video, audio, candidateUrls, bestHost, authReferer, fallbackMirrors)
+    }
+
+    /** True for known low-reliability Bilibili PCDN / MCDN / raw-IP edge hosts. */
+    internal fun isPcdnHost(host: String): Boolean {
+        val h = host.lowercase()
+        return ".mcdn.bilivideo." in h ||
+            h.endsWith(".mountaintoys.cn") ||
+            h.endsWith(".szbdyd.com") ||
+            RAW_IP_HOST_REGEX.matches(h)
+    }
+
+    /**
+     * Picks up to [limit] diverse fast backup mirrors from [rankedHosts] (excluding [bestHost]
+     * and PCDN nodes). When [bestHost] is a `tf` mirror (`upos-tf-*` / `proxy-tf-*`), standard
+     * mirrors are placed ahead of other `tf` mirrors so a 403 on `tf` fails over to a regular edge.
+     */
+    internal fun selectFallbackMirrors(
+        rankedHosts: List<String>,
+        bestHost: String,
+        limit: Int = MAX_FALLBACK_MIRRORS,
+    ): List<String> {
+        val filtered = rankedHosts.distinct().filter { it != bestHost && !isPcdnHost(it) }
+        val ordered = if (bestHost.startsWith("upos-tf-") || bestHost.startsWith("proxy-tf-")) {
+            val (standard, tf) = filtered.partition { !it.startsWith("upos-tf-") && !it.startsWith("proxy-tf-") }
+            standard + tf
+        } else {
+            filtered
+        }
+        return ordered.take(limit)
     }
 
     // ── Explicit mirror rewrite ─────────────────────────────────────────────
 
     /**
-     * Promotes the best Bilibili URL to primary (rewritten to [mirrorHost]) while preserving
-     * genuinely diverse original CDN edges as backups instead of duplicating [mirrorHost].
+     * Promotes the best Bilibili URL to primary (rewritten to [mirrorHost]), inserts rewritten
+     * runner-up [fallbackMirrorHosts] ahead of API originals, and preserves diverse original CDN
+     * edges behind them (with MCDN nodes demoted last).
      */
     internal fun rewriteStreamUrls(
         primary: String,
         backups: List<String>,
         mirrorHost: String,
+        fallbackMirrorHosts: List<String> = emptyList(),
     ): Pair<String, List<String>> {
         val all = (listOf(primary) + backups).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (all.isEmpty()) return primary to backups
@@ -208,6 +268,7 @@ object CdnSpeedProbe {
         val tier1 = all.firstOrNull { it.contains("/upgcxcode/") }
         val tier2 = all.firstOrNull { !MCDN_TF_REGEX.containsMatchIn(it) }
         val tier3 = all.firstOrNull { MCDN_TF_REGEX.containsMatchIn(it) }
+        val rewriteTemplate = tier0 ?: tier1
 
         val bestPrimary = when {
             tier0 != null -> replaceHost(tier0, mirrorHost)
@@ -218,6 +279,13 @@ object CdnSpeedProbe {
         }
 
         val orderedBackups = LinkedHashSet<String>()
+        if (rewriteTemplate != null) {
+            for (fbHost in fallbackMirrorHosts.distinct()) {
+                if (fbHost == mirrorHost) continue
+                val fbUrl = replaceHost(rewriteTemplate, fbHost)
+                if (fbUrl != bestPrimary) orderedBackups.add(fbUrl)
+            }
+        }
         for (url in all) {
             if (!MCDN_TF_REGEX.containsMatchIn(url) && !isOsMcdn(url) && url != bestPrimary) {
                 orderedBackups.add(url)
@@ -239,7 +307,8 @@ object CdnSpeedProbe {
 
     /**
      * Rewrites every Bilibili stream in the candidate set so its primary points at [mirrorHost]
-     * while keeping diverse original backup CDNs behind it. Non-Bilibili streams are untouched.
+     * while keeping runner-up mirrors and diverse original backup CDNs behind it. Non-Bilibili
+     * streams are untouched.
      */
     private fun rewriteToMirror(
         video: MediaStream?,
@@ -247,12 +316,13 @@ object CdnSpeedProbe {
         candidateUrls: List<String>,
         mirrorHost: String,
         authReferer: String?,
+        fallbackMirrorHosts: List<String> = emptyList(),
     ): Pair<MediaStream?, MediaStream?> {
         if (candidateUrls.isEmpty()) return video to audio
 
         var changedUrls = 0
         fun rewriteStream(s: MediaStream): MediaStream {
-            val (newUrl, newBackups) = rewriteStreamUrls(s.url, s.backupUrls, mirrorHost)
+            val (newUrl, newBackups) = rewriteStreamUrls(s.url, s.backupUrls, mirrorHost, fallbackMirrorHosts)
             if (newUrl == s.url && newBackups == s.backupUrls) return s
             if (newUrl != s.url) changedUrls++
             changedUrls += newBackups.count { it !in s.backupUrls }

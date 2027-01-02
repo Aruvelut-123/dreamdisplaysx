@@ -10,12 +10,21 @@ import java.awt.font.TextLayout
 import java.io.File
 import java.io.FileInputStream
 import java.text.AttributedString
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 
 /** AWT-only font loader. Instantiate this backend only after [OverlayTextSupport.available]. */
 internal object AwtOverlayFontProvider {
     private val logger = DreamLog.of("AwtOverlayFontProvider")
     private const val CJK_PROBE = '\u4E2D'
+    private const val MAX_DERIVED_CACHE = 64
+
+    private data class FontKey(val style: Int, val sizePx: Int)
+    private data class LoadedPrimary(val path: String?, val font: Font)
+
+    private val primaryDerivedCache = ConcurrentHashMap<FontKey, Font>()
+    private val secondaryDerivedCache = ConcurrentHashMap<FontKey, List<Font>>()
+    private val registeredDerivedCache = ConcurrentHashMap<FontKey, List<Font>>()
 
     /** One code-point-safe font run used by the shared measurement and drawing layout. */
     internal data class FontRun(val start: Int, val endExclusive: Int, val font: Font)
@@ -37,9 +46,44 @@ internal object AwtOverlayFontProvider {
     }
 
     /**
-     * Selects the logical composite for text it can display. A physical CJK face is returned only
-     * when the whole string is one fallback run; mixed strings are shaped through [layout] so a CJK
-     * fallback cannot replace Arabic, Hebrew, Devanagari, emoji, or any other logical-font run.
+     * Strips variation selectors and zero-width format characters that OpenJDK AWT renders as
+     * stray tofu boxes (`口`) beside otherwise supported symbols (e.g. `❤️` -> `❤口`).
+     * Returns [text] unchanged when no such code points are present or stripping would leave it empty.
+     */
+    internal fun sanitizeForRendering(text: String): String {
+        var needsStrip = false
+        var scan = 0
+        while (scan < text.length) {
+            val cp = text.codePointAt(scan)
+            if (isIgnorableOverlayCodePoint(cp)) {
+                needsStrip = true
+                break
+            }
+            scan += Character.charCount(cp)
+        }
+        if (!needsStrip) return text
+
+        val sb = StringBuilder(text.length)
+        var offset = 0
+        while (offset < text.length) {
+            val cp = text.codePointAt(offset)
+            if (!isIgnorableOverlayCodePoint(cp)) sb.appendCodePoint(cp)
+            offset += Character.charCount(cp)
+        }
+        return if (sb.isEmpty()) text else sb.toString()
+    }
+
+    private fun isIgnorableOverlayCodePoint(cp: Int): Boolean =
+        cp == 0xFE0E ||
+            cp == 0xFE0F ||
+            cp == 0x200B ||
+            cp == 0x2060 ||
+            cp == 0xFEFF ||
+            cp in 0xE0100..0xE01EF
+
+    /**
+     * Selects the logical composite for text it can display. A physical fallback face is returned
+     * only when the whole string is one fallback run; mixed strings are shaped through [layout].
      */
     fun fontFor(text: String, style: Int, sizePx: Int): Font {
         val logical = logicalFont(style, sizePx)
@@ -51,14 +95,42 @@ internal object AwtOverlayFontProvider {
     internal fun fontRuns(text: String, style: Int, sizePx: Int): List<FontRun> =
         fontRuns(text, logicalFont(style, sizePx))
 
-    /** Package-visible overload keeps font-run selection deterministic in JVM tests. */
+    /** Package-visible overload keeping single-fallback selection deterministic in JVM tests. */
     internal fun fontRuns(text: String, logical: Font, cjk: Font? = null): List<FontRun> {
         if (text.isEmpty()) return emptyList()
         if (logical.canDisplayUpTo(text) == -1) {
             return listOf(FontRun(0, text.length, logical))
         }
+        if (cjk != null) {
+            return fontRuns(text, logical, listOf(cjk))
+        }
 
-        val fallback = cjk ?: missingCjkFont(text, logical)
+        val key = FontKey(logical.style, logical.size.coerceAtLeast(1))
+        val primary = derivedPrimaryCjk(key)
+        val fallbacks = ArrayList<Font>(1)
+        fallbacks += primary
+        if (hasUncoveredCodePoint(text, logical, fallbacks)) {
+            fallbacks.addAll(derivedSecondaryFallbacks(key))
+        }
+        if (hasUncoveredCodePoint(text, logical, fallbacks)) {
+            fallbacks.addAll(derivedRegisteredFallbacks(key))
+        }
+        return fontRuns(text, logical, fallbacks)
+    }
+
+    /**
+     * Builds Unicode-safe font runs across [logical] and ordered [fallbacks].
+     *
+     * Any code point missing from [logical] — including fullwidth punctuation, ellipsis, kaomoji
+     * characters, math symbols, arrows, and rare CJK glyphs — is routed to the first fallback font
+     * that actually carries the glyph instead of gating fallback behind an `isCjk()` check.
+     */
+    internal fun fontRuns(text: String, logical: Font, fallbacks: List<Font>): List<FontRun> {
+        if (text.isEmpty()) return emptyList()
+        if (logical.canDisplayUpTo(text) == -1) {
+            return listOf(FontRun(0, text.length, logical))
+        }
+
         val runs = ArrayList<FontRun>()
         var start = 0
         var selected: Font? = null
@@ -68,8 +140,7 @@ internal object AwtOverlayFontProvider {
             val next = offset + Character.charCount(codePoint)
             val font = when {
                 logical.canDisplay(codePoint) -> logical
-                isCjk(codePoint) && fallback?.canDisplay(codePoint) == true -> fallback
-                else -> logical
+                else -> fallbacks.firstOrNull { it.canDisplay(codePoint) } ?: logical
             }
             if (selected == null) {
                 selected = font
@@ -85,12 +156,23 @@ internal object AwtOverlayFontProvider {
         return runs
     }
 
-    /** Creates a shaped layout whose metrics and drawing use exactly the same font runs. */
+    private fun hasUncoveredCodePoint(text: String, logical: Font, fallbacks: List<Font>): Boolean {
+        var offset = 0
+        while (offset < text.length) {
+            val cp = text.codePointAt(offset)
+            if (!logical.canDisplay(cp) && fallbacks.none { it.canDisplay(cp) }) return true
+            offset += Character.charCount(cp)
+        }
+        return false
+    }
+
+    /** Creates a shaped layout whose metrics and drawing use exactly the same sanitized font runs. */
     internal fun layout(text: String, style: Int, sizePx: Int, frc: FontRenderContext): OverlayLayout {
         require(text.isNotEmpty()) { "Text layout cannot be empty" }
+        val sanitized = sanitizeForRendering(text)
         val logical = logicalFont(style, sizePx)
-        val runs = fontRuns(text, logical)
-        val attributed = AttributedString(text)
+        val runs = fontRuns(sanitized, logical)
+        val attributed = AttributedString(sanitized)
         for (run in runs) {
             attributed.addAttribute(TextAttribute.FONT, run.font, run.start, run.endExclusive)
         }
@@ -103,42 +185,85 @@ internal object AwtOverlayFontProvider {
             sizePx.coerceAtLeast(1).toFloat(),
         )
 
-    private fun missingCjkFont(text: String, logical: Font): Font? {
-        var offset = 0
-        var missing = false
-        while (offset < text.length) {
-            val codePoint = text.codePointAt(offset)
-            if (isCjk(codePoint) && !logical.canDisplay(codePoint)) {
-                missing = true
-                break
-            }
-            offset += Character.charCount(codePoint)
+    private fun derivedPrimaryCjk(key: FontKey): Font {
+        if (primaryDerivedCache.size > MAX_DERIVED_CACHE) primaryDerivedCache.clear()
+        return primaryDerivedCache.getOrPut(key) {
+            primaryCjk.font.deriveFont(key.style, key.sizePx.toFloat())
         }
-        return if (missing) cjkFont.deriveFont(logical.style, logical.size2D) else null
     }
 
-    private val cjkFont: Font by lazy {
+    private fun derivedSecondaryFallbacks(key: FontKey): List<Font> {
+        if (secondaryDerivedCache.size > MAX_DERIVED_CACHE) secondaryDerivedCache.clear()
+        return secondaryDerivedCache.getOrPut(key) {
+            secondarySystemFonts.map { it.deriveFont(key.style, key.sizePx.toFloat()) }
+        }
+    }
+
+    private fun derivedRegisteredFallbacks(key: FontKey): List<Font> {
+        if (registeredDerivedCache.size > MAX_DERIVED_CACHE) registeredDerivedCache.clear()
+        return registeredDerivedCache.getOrPut(key) {
+            registeredVectorFonts.map { it.deriveFont(key.style, key.sizePx.toFloat()) }
+        }
+    }
+
+    private val primaryCjk: LoadedPrimary by lazy {
         try {
             loadCjkFont()
         } catch (error: Exception) {
             OverlayTextSupport.reportFailure("CJK font initialization", error)
-            Font(Font.SANS_SERIF, Font.PLAIN, 12)
+            LoadedPrimary(null, Font(Font.SANS_SERIF, Font.PLAIN, 12))
         } catch (error: LinkageError) {
             OverlayTextSupport.reportFailure("CJK font initialization", error)
-            Font(Font.SANS_SERIF, Font.PLAIN, 12)
+            LoadedPrimary(null, Font(Font.SANS_SERIF, Font.PLAIN, 12))
         }
     }
 
-    private fun loadCjkFont(): Font {
+    private val secondarySystemFonts: List<Font> by lazy {
+        try {
+            loadSecondarySystemFonts(primaryCjk.path)
+        } catch (error: Exception) {
+            OverlayTextSupport.reportFailure("secondary system font initialization", error)
+            emptyList()
+        } catch (error: LinkageError) {
+            OverlayTextSupport.reportFailure("secondary system font initialization", error)
+            emptyList()
+        }
+    }
+
+    private val registeredVectorFonts: List<Font> by lazy {
+        try {
+            GraphicsEnvironment.getLocalGraphicsEnvironment().allFonts
+                .filterNot { isBitmapEmojiFont(it) }
+                .distinctBy { it.fontName }
+        } catch (error: Exception) {
+            OverlayTextSupport.reportFailure("registered fallback font lookup", error)
+            emptyList()
+        } catch (error: LinkageError) {
+            OverlayTextSupport.reportFailure("registered fallback font lookup", error)
+            emptyList()
+        }
+    }
+
+    private fun isBitmapEmojiFont(font: Font): Boolean =
+        font.fontName.contains("ColorEmoji", ignoreCase = true) ||
+            font.family.contains("ColorEmoji", ignoreCase = true)
+
+    private fun loadCjkFont(): LoadedPrimary {
         val candidates = linkedSetOf<String>()
         System.getProperty("dreamdisplaysx.fontFile")?.trim()?.takeIf { it.isNotEmpty() }?.let(candidates::add)
         candidates += listOf(
             "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJK-Bold.ttc",
             "/system/fonts/NotoSansCJKsc-Regular.otf",
             "/system/fonts/NotoSansSC-Regular.otf",
             "/system/fonts/NotoSansCJK-Regular.otf",
             "/system/fonts/NotoSansCJK-VF.ttf",
             "/system/fonts/NotoSansCJKsc-VF.ttf",
+            "/system/fonts/MiSans-Regular.ttf",
+            "/system/fonts/MiSansVF.ttf",
+            "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+            "/system/fonts/OPPO-Sans-Regular.ttf",
+            "/system/fonts/SysSans-Hans-Regular.ttf",
             "/system/fonts/DroidSansFallback.ttf",
             "/system/fonts/SourceHanSansCN-Regular.otf",
             "/system_ext/fonts/NotoSansCJK-Regular.ttc",
@@ -153,16 +278,15 @@ internal object AwtOverlayFontProvider {
         }
 
         for (path in candidates) {
-            loadFont(File(path))?.let { font ->
-                if (font.canDisplay(CJK_PROBE)) {
-                    logger.info("Using CJK overlay font {}.", path)
-                    return font
-                }
+            loadCjkFontFile(File(path))?.let { font ->
+                logger.info("Using CJK overlay font {}.", path)
+                return LoadedPrimary(path, font)
             }
         }
 
         try {
-            GraphicsEnvironment.getLocalGraphicsEnvironment().allFonts.firstOrNull { it.canDisplay(CJK_PROBE) }
+            GraphicsEnvironment.getLocalGraphicsEnvironment().allFonts
+                .firstOrNull { !isBitmapEmojiFont(it) && it.canDisplay(CJK_PROBE) }
         } catch (error: Exception) {
             OverlayTextSupport.reportFailure("registered CJK font lookup", error)
             null
@@ -171,32 +295,68 @@ internal object AwtOverlayFontProvider {
             null
         }?.let { font ->
             logger.info("Using registered CJK overlay font {}.", font.family)
-            return font
+            return LoadedPrimary(null, font)
         }
 
         logger.warn("No CJK-capable overlay font found; keeping the logical SansSerif composite.")
-        return Font(Font.SANS_SERIF, Font.PLAIN, 12)
+        return LoadedPrimary(null, Font(Font.SANS_SERIF, Font.PLAIN, 12))
     }
 
-    private fun loadFont(file: File): Font? {
-        if (!file.isFile || !file.canRead()) return null
+    private fun loadSecondarySystemFonts(primaryPath: String?): List<Font> {
+        val loaded = ArrayList<Font>()
+        for (path in SECONDARY_SYSTEM_FONT_PATHS) {
+            if (path == primaryPath) continue
+            if (path.contains("ColorEmoji", ignoreCase = true)) continue
+            val file = File(path)
+            if (!file.isFile || !file.canRead()) continue
+            loadAnyFaces(file).forEach { face ->
+                if (!isBitmapEmojiFont(face)) loaded += face
+            }
+        }
+        if (loaded.isNotEmpty()) {
+            logger.info("Loaded {} secondary overlay fallback font face(s).", loaded.size)
+        }
+        return loaded
+    }
+
+    private fun loadCjkFontFile(file: File): Font? {
+        val faces = loadAnyFaces(file).filter { it.canDisplay(CJK_PROBE) && !isBitmapEmojiFont(it) }
+        if (faces.isEmpty()) return null
+        return faces.firstOrNull { face ->
+            val label = "${face.fontName} ${face.name} ${face.psName}"
+            label.contains("SC", ignoreCase = true) ||
+                label.contains("Hans", ignoreCase = true) ||
+                label.contains("CN", ignoreCase = true)
+        } ?: faces.first()
+    }
+
+    private fun loadAnyFaces(file: File): Array<Font> {
+        if (!file.isFile || !file.canRead()) return emptyArray()
         return try {
             FileInputStream(file).use { input ->
-                Font.createFonts(input).firstOrNull { it.canDisplay(CJK_PROBE) }
+                Font.createFonts(input)
             }
         } catch (error: Exception) {
             OverlayTextSupport.reportFailure("font file ${file.path}", error)
-            null
+            emptyArray()
         } catch (error: LinkageError) {
             OverlayTextSupport.reportFailure("font file ${file.path}", error)
-            null
+            emptyArray()
         }
     }
 
-    private fun isCjk(codePoint: Int): Boolean =
-        codePoint in 0x3000..0x30FF || // CJK punctuation, Hiragana, Katakana
-            codePoint in 0x3400..0x9FFF || // CJK unified ideographs
-            codePoint in 0xAC00..0xD7AF || // Hangul syllables
-            codePoint in 0xF900..0xFAFF || // CJK compatibility ideographs
-            codePoint in 0x20000..0x2FA1F // CJK extensions and compatibility ideographs
+    private val SECONDARY_SYSTEM_FONT_PATHS = listOf(
+        "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+        "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+        "/system/fonts/NotoSansSymbols2-Regular.ttf",
+        "/system/fonts/NotoSansMath-Regular.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/RobotoStatic-Regular.ttf",
+        "/system/fonts/DroidSansFallback.ttf",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
+        "/system/fonts/NotoSansArabic-Regular.ttf",
+        "/system/fonts/NotoSansDevanagari-Regular.ttf",
+        "/system/fonts/NotoSansHebrew-Regular.ttf",
+        "/system/fonts/NotoSansThai-Regular.ttf",
+    )
 }

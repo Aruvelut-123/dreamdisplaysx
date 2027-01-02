@@ -1633,12 +1633,12 @@ class DisplayScreen(
     }
 
     /**
-     * The pixel height used for GPU texture allocation: the user's quality setting, but never
-     * below the resolved video's own height — a 4K stream stays 4K on screen even when the
-     * quality setting is Auto (which would otherwise cap the texture at [DEFAULT_QUALITY]).
+     * The pixel height used for GPU texture allocation: follows the resolved source height so a
+     * 480p stream is never CPU-upscaled to 1080p on mobile devices, while still honoring any
+     * explicit [qualityCap] (such as broadcast's 720p cap).
      */
     private fun effectiveTextureHeight(): Int =
-        maxOf(parseQualityOrDefault(), videoContentHeight)
+        resolveEffectiveTextureHeight(quality.targetHeight, qualityCap, videoContentHeight)
 
     /** Last raytraced acoustic environment, refreshed on the [ENV_PROBE_INTERVAL_TICKS] cadence. */
     private var cachedEnvironment: AcousticEnvironment = AcousticEnvironment.OPEN_AIR
@@ -1837,6 +1837,22 @@ class DisplayScreen(
 
         /** Fallback target quality (pixel height) when none is resolvable. */
         private const val DEFAULT_QUALITY = 1080
+
+        /**
+         * Resolves GPU texture height from the selected quality, optional cap, and source height.
+         * Uses native source height when known (respecting [qualityCap] if positive) so lower-res
+         * videos are not needlessly upscaled on CPU before GPU upload.
+         */
+        internal fun resolveEffectiveTextureHeight(
+            qualityTargetHeight: Int?,
+            qualityCap: Int,
+            videoContentHeight: Int,
+            defaultQuality: Int = DEFAULT_QUALITY,
+        ): Int {
+            val fallback = if (qualityCap > 0) qualityCap else (qualityTargetHeight ?: defaultQuality)
+            if (videoContentHeight <= 0) return fallback
+            return if (qualityCap > 0) minOf(videoContentHeight, qualityCap) else videoContentHeight
+        }
 
         /** Quality rungs [applyDistanceSteps] moves down through, highest to lowest. */
         private val QUALITY_LADDER = intArrayOf(1080, 720, 480, 360, 240, 144)

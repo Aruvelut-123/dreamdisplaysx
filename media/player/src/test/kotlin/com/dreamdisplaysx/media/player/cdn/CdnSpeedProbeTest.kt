@@ -111,4 +111,75 @@ class CdnSpeedProbeTest {
         assertEquals(primaryIn, primary)
         assertEquals(backupsIn, backups)
     }
+
+    @Test
+    fun `rewriteStreamUrls inserts fallbackMirrorHosts before api originals without duplicating mirrorHost`() {
+        val mcdn = "https://xy171x43x247x146xy.mcdn.bilivideo.cn:8082/v1/resource/555.m4s"
+        val mountain = "https://hzf5301b.edge.mountaintoys.cn/upgcxcode/5/video.m4s?os=mcdn"
+        val uposOrig = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/5/video.m4s?os=upos"
+
+        val (primary, backups) = CdnSpeedProbe.rewriteStreamUrls(
+            primary = mcdn,
+            backups = listOf(mountain, uposOrig),
+            mirrorHost = "upos-tf-all-hw.bilivideo.com",
+            fallbackMirrorHosts = listOf(
+                "upos-tf-all-hw.bilivideo.com",
+                "upos-sz-mirror08h.bilivideo.com",
+                "upos-sz-mirror08ct.bilivideo.com",
+                "upos-sz-mirror08c.bilivideo.com",
+            ),
+        )
+
+        assertEquals("https://upos-tf-all-hw.bilivideo.com/upgcxcode/5/video.m4s?os=upos", primary)
+        assertEquals(
+            listOf(
+                "https://upos-sz-mirror08h.bilivideo.com/upgcxcode/5/video.m4s?os=upos",
+                "https://upos-sz-mirror08ct.bilivideo.com/upgcxcode/5/video.m4s?os=upos",
+                "https://upos-sz-mirror08c.bilivideo.com/upgcxcode/5/video.m4s?os=upos",
+                uposOrig,
+                mountain,
+                mcdn,
+            ),
+            backups,
+        )
+    }
+
+    @Test
+    fun `selectFallbackMirrors prioritizes standard mirrors ahead of tf and skips pcdn`() {
+        val ranked = listOf(
+            "upos-tf-all-hw.bilivideo.com",
+            "upos-tf-all-tx.bilivideo.com",
+            "hzf5301b.edge.mountaintoys.cn",
+            "xy116x196x153x27xy.mcdn.bilivideo.cn",
+            "1.2.3.4",
+            "upos-sz-mirror08h.bilivideo.com",
+            "upos-sz-mirror08ct.bilivideo.com",
+            "upos-sz-mirror08c.bilivideo.com",
+        )
+
+        val fallbacks = CdnSpeedProbe.selectFallbackMirrors(
+            rankedHosts = ranked,
+            bestHost = "upos-tf-all-hw.bilivideo.com",
+            limit = 3,
+        )
+
+        assertEquals(
+            listOf(
+                "upos-sz-mirror08h.bilivideo.com",
+                "upos-sz-mirror08ct.bilivideo.com",
+                "upos-sz-mirror08c.bilivideo.com",
+            ),
+            fallbacks,
+        )
+    }
+
+    @Test
+    fun `isPcdnHost detects mcdn mountaintoys szbdyd and raw ip hosts`() {
+        assertTrue(CdnSpeedProbe.isPcdnHost("xy116x196x153x27xy.mcdn.bilivideo.cn"))
+        assertTrue(CdnSpeedProbe.isPcdnHost("hzf5301b.edge.mountaintoys.cn"))
+        assertTrue(CdnSpeedProbe.isPcdnHost("foo.szbdyd.com"))
+        assertTrue(CdnSpeedProbe.isPcdnHost("123.45.67.89"))
+        assertFalse(CdnSpeedProbe.isPcdnHost("upos-sz-mirror08h.bilivideo.com"))
+        assertFalse(CdnSpeedProbe.isPcdnHost("upos-tf-all-hw.bilivideo.com"))
+    }
 }

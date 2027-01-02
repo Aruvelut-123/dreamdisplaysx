@@ -8,6 +8,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class OverlayTextSupportTest {
@@ -149,5 +150,77 @@ class OverlayTextSupportTest {
         } finally {
             graphics.dispose()
         }
+    }
+
+    @Test
+    fun `non-CJK punctuation kaomoji and symbols route to fallback when missing from logical font`() {
+        val logical = object : Font(Font.SANS_SERIF, Font.PLAIN, 20) {
+            override fun canDisplay(codePoint: Int): Boolean = codePoint in 0x20..0x7E
+            override fun canDisplayUpTo(str: String): Int {
+                var offset = 0
+                while (offset < str.length) {
+                    val cp = str.codePointAt(offset)
+                    if (!canDisplay(cp)) return offset
+                    offset += Character.charCount(cp)
+                }
+                return -1
+            }
+        }
+        val fallback = object : Font(Font.SERIF, Font.PLAIN, 20) {
+            private val covered = setOf(
+                '！'.code, '？'.code, '，'.code, '～'.code, '…'.code,
+                '￣'.code, '▽'.code, '≧'.code, '☆'.code, '★'.code, '♪'.code,
+            )
+            override fun canDisplay(codePoint: Int): Boolean = codePoint in covered
+        }
+
+        val text = "A！？，～……￣▽≧☆★♪B"
+        val runs = AwtOverlayFontProvider.fontRuns(text, logical, listOf(fallback))
+
+        assertEquals(3, runs.size)
+        assertSame(logical, runs[0].font)
+        assertEquals("A", text.substring(runs[0].start, runs[0].endExclusive))
+        assertSame(fallback, runs[1].font)
+        assertEquals("！？，～……￣▽≧☆★♪", text.substring(runs[1].start, runs[1].endExclusive))
+        assertSame(logical, runs[2].font)
+        assertEquals("B", text.substring(runs[2].start, runs[2].endExclusive))
+    }
+
+    @Test
+    fun `logical font remains preferred whenever it covers a code point`() {
+        val logical = object : Font(Font.SANS_SERIF, Font.PLAIN, 20) {
+            override fun canDisplay(codePoint: Int): Boolean = codePoint == 'A'.code || codePoint == '☆'.code
+            override fun canDisplayUpTo(str: String): Int {
+                var offset = 0
+                while (offset < str.length) {
+                    val cp = str.codePointAt(offset)
+                    if (!canDisplay(cp)) return offset
+                    offset += Character.charCount(cp)
+                }
+                return -1
+            }
+        }
+        val fallback = object : Font(Font.SERIF, Font.PLAIN, 20) {
+            override fun canDisplay(codePoint: Int): Boolean = true
+        }
+
+        val text = "A☆！"
+        val runs = AwtOverlayFontProvider.fontRuns(text, logical, listOf(fallback))
+
+        assertEquals(2, runs.size)
+        assertSame(logical, runs[0].font)
+        assertEquals("A☆", text.substring(runs[0].start, runs[0].endExclusive))
+        assertSame(fallback, runs[1].font)
+        assertEquals("！", text.substring(runs[1].start, runs[1].endExclusive))
+    }
+
+    @Test
+    fun `sanitizeForRendering strips variation selectors and zero-width markers`() {
+        val plain = "普通弹幕ABC"
+        assertTrue(AwtOverlayFontProvider.sanitizeForRendering(plain) === plain)
+        assertEquals("❤测试", AwtOverlayFontProvider.sanitizeForRendering("❤️测试\u200B"))
+        assertEquals("ab", AwtOverlayFontProvider.sanitizeForRendering("\uFEFFa\u2060\uFE0Eb"))
+        val onlyIgnorable = "\uFE0F\u200B"
+        assertEquals(onlyIgnorable, AwtOverlayFontProvider.sanitizeForRendering(onlyIgnorable))
     }
 }

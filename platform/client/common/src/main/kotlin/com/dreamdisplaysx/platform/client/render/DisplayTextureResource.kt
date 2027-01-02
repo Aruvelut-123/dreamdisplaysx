@@ -16,6 +16,7 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.renderer.texture.AbstractTexture
 import net.minecraft.client.renderer.texture.DynamicTexture
 import java.util.*
+import kotlin.math.roundToInt
 
 /** Owns the per-display GPU resources and their allocation / release lifecycle. Depending on the pipeline mode this is either one RGBA texture or three YUV planes. */
 class DisplayTextureResource(private val uuid: UUID) {
@@ -147,7 +148,7 @@ class DisplayTextureResource(private val uuid: UUID) {
         blockWidth: Int, blockHeight: Int, qualityHeight: Int, contentAspect: Double,
     ): Pair<Int, Int> {
         val aspect = if (contentAspect > 0.0) contentAspect else blockWidth / blockHeight.toDouble()
-        val width = (aspect * qualityHeight).toInt()
+        val width = (aspect * qualityHeight).roundToInt()
         return width.toEvenDimension() to qualityHeight.toEvenDimension()
     }
 

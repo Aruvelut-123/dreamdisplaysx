@@ -4,6 +4,8 @@ import com.dreamdisplaysx.api.media.model.FramePixelFormat
 import com.dreamdisplaysx.api.media.player.FrameUploaderFactory
 import com.dreamdisplaysx.api.media.player.GpuTextureRef
 import com.dreamdisplaysx.api.media.stream.model.MediaStream
+import com.dreamdisplaysx.api.security.policy.MediaHosts
+import com.dreamdisplaysx.media.player.cdn.CdnSpeedProbe
 import com.dreamdisplaysx.media.player.diagnostics.MediaDiagnostics
 import com.dreamdisplaysx.media.player.managers.WarmTrack
 import com.dreamdisplaysx.media.player.pipeline.FrameSurface
@@ -773,14 +775,17 @@ internal class FfmpegSession(
         isAborted: () -> Boolean,
         label: String,
     ): FfmpegDemuxer? {
-        val candidates = (listOf(stream.url) + stream.backupUrls)
+        val rawCandidates = (listOf(stream.url) + stream.backupUrls)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-        if (candidates.isEmpty()) {
+        if (rawCandidates.isEmpty()) {
             logger.warn("{} {}: blank url", debugLabel, label)
             return null
         }
+        val (usable, penalized) = rawCandidates.partition { CdnSpeedProbe.isHostUsable(it) }
+        val candidates = usable + penalized
+        val failedUrls = ArrayList<String>()
         for ((index, rawUrl) in candidates.withIndex()) {
             if (isAborted()) return null
             val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(rawUrl) }.getOrElse { error ->
@@ -799,6 +804,7 @@ internal class FfmpegSession(
                 val wasAborted = dm.isAborted || isAborted()
                 dm.close()
                 if (wasAborted) return null
+                failedUrls += rawUrl
                 logger.warn(
                     "{} {} open failed ({}/{}): {}",
                     debugLabel, label, index + 1, candidates.size, err,
@@ -810,9 +816,18 @@ internal class FfmpegSession(
                 return null
             }
             if (audioOnly && dm.audioStreamIndex < 0) {
+                failedUrls += rawUrl
                 logger.warn("{} {} candidate {}/{} has no audio stream", debugLabel, label, index + 1, candidates.size)
                 dm.close()
                 continue
+            }
+            if (failedUrls.isNotEmpty()) {
+                val winnerHost = MediaHosts.hostOf(rawUrl)
+                for (failed in failedUrls) {
+                    if (MediaHosts.hostOf(failed) != winnerHost) {
+                        CdnSpeedProbe.penalizeHost(failed)
+                    }
+                }
             }
             if (index > 0) {
                 logger.info("{} {} opened backup candidate {}/{}", debugLabel, label, index + 1, candidates.size)
@@ -1262,16 +1277,25 @@ internal class FfmpegSession(
                     val size = dm.packetSize()
                     val pts = dm.packetPtsMicros()
                     if (!replaying) recordReplayPacket(dm, view, size, pts)
-                    when (val dr = sv.decode(view, size, pts)) {
-                        AndroidMediaCodecHwSolver.Result.FRAME_READY ->
-                            // 用帧自己的 PTS，而不是刚送进去那个包的 PTS：B 帧重排后两者不同序，
-                            // 拿输入包的时间戳会让显示时刻算错（画面抖动 / 显示同步失效）。
-                            deliverFrame(lease, sv, sv.lastFramePtsMicros)
-                        AndroidMediaCodecHwSolver.Result.NEED_MORE_INPUT -> Unit // 常态，继续送包
+                    when (val dr = sv.decodePacket(
+                        data = view,
+                        size = size,
+                        ptsMicros = pts,
+                        targetWidth = expectedW,
+                        targetHeight = expectedH,
+                        isAborted = { lease.isStopRequested || stopped.get() || released.get() },
+                    ) { framePts ->
+                        // 用帧自己的 PTS，而不是刚送进去那个包的 PTS：B 帧重排后两者不同序，
+                        // 拿输入包的时间戳会让显示时刻算错（画面抖动 / 显示同步失效）。
+                        deliverFrame(lease, sv, framePts)
+                    }) {
+                        AndroidMediaCodecHwSolver.Result.FRAME_READY,
+                        AndroidMediaCodecHwSolver.Result.NEED_MORE_INPUT -> Unit // 帧已在回调中交付
                         AndroidMediaCodecHwSolver.Result.EOF -> {
                             if (lease.isStopRequested || stopped.get() || released.get() ||
                                 sessionEpoch.get() != expectedEpoch
                             ) return
+                            clock.rebaseTo(currentPacingNanos())
                             finishNormally()
                             return
                         }
@@ -1307,11 +1331,19 @@ internal class FfmpegSession(
                     if (lease.isStopRequested || stopped.get() || released.get() ||
                         sessionEpoch.get() != expectedEpoch
                     ) return
+                    sv.drain(
+                        targetWidth = expectedW,
+                        targetHeight = expectedH,
+                        isAborted = { lease.isStopRequested || stopped.get() || released.get() },
+                    ) { framePts ->
+                        deliverFrame(lease, sv, framePts)
+                    }
                     // 音频来自独立输入时，排空由音频线程自己负责。
                     if (audioDemuxer == null) drainMuxedAudio(lease)
                     if (lease.isStopRequested || stopped.get() || released.get() ||
                         sessionEpoch.get() != expectedEpoch
                     ) return
+                    clock.rebaseTo(currentPacingNanos())
                     finishNormally()
                     return
                 }
@@ -1360,9 +1392,16 @@ internal class FfmpegSession(
                     b.clear()
                     b.put(p.data)
                     b.flip()
-                    when (sv.decode(b, size, p.ptsMicros)) {
-                        AndroidMediaCodecHwSolver.Result.FRAME_READY ->
-                            deliverFrame(lease, sv, sv.lastFramePtsMicros)
+                    when (sv.decodePacket(
+                        data = b,
+                        size = size,
+                        ptsMicros = p.ptsMicros,
+                        targetWidth = expectedW,
+                        targetHeight = expectedH,
+                        isAborted = { lease.isStopRequested || stopped.get() || released.get() },
+                    ) { framePts ->
+                        deliverFrame(lease, sv, framePts)
+                    }) {
                         AndroidMediaCodecHwSolver.Result.ERROR -> {
                             if (!lease.isStopRequested && !stopped.get() && !released.get()) {
                                 logger.warn("{} replay decode error: {}", debugLabel, sv.lastError)
@@ -1371,6 +1410,13 @@ internal class FfmpegSession(
                         }
                         else -> Unit
                     }
+                }
+                sv.drain(
+                    targetWidth = expectedW,
+                    targetHeight = expectedH,
+                    isAborted = { lease.isStopRequested || stopped.get() || released.get() },
+                ) { framePts ->
+                    deliverFrame(lease, sv, framePts)
                 }
                 // 快照播完：保持画面，不做 EOS 上报——直播接入由 attachLiveAfterReplay 负责。
                 while (!lease.isStopRequested && !stopped.get() && !released.get()) {
@@ -1880,9 +1926,10 @@ internal class FfmpegSession(
         currentOffsetNanos = offsetNanos
         currentQuality = lastQuality
         if (!wasPlaying) {
-            // 冷暂停里 seek：只记位置，下次 start 从那里开始。
+            // 已停止/EOS 会话无法原地 seek：记录目标位置并返回 false，
+            // 让上层（如 MediaPlayer.restartFromBeginning）改走完整 startStreams。
             clock.reset(offsetNanos)
-            return true
+            return false
         }
         return start(streamSet, offsetNanos, lastQuality)
     }
@@ -2045,9 +2092,17 @@ internal class FfmpegSession(
                     val size = dm.packetSize()
                     val pts = dm.packetPtsMicros()
                     if (view != null) {
-                        when (sv.decode(view, size, pts)) {
-                            AndroidMediaCodecHwSolver.Result.FRAME_READY ->
-                                deliverIncomingFrame(lease, sv, sv.lastFramePtsMicros)
+                        when (sv.decodePacket(
+                            data = view,
+                            size = size,
+                            ptsMicros = pts,
+                            targetWidth = incomingExpectedW,
+                            targetHeight = incomingExpectedH,
+                            isAborted = { lease.isStopRequested || incomingAborted.get() || released.get() },
+                        ) { framePts ->
+                            deliverIncomingFrame(lease, sv, framePts)
+                        }) {
+                            AndroidMediaCodecHwSolver.Result.FRAME_READY,
                             AndroidMediaCodecHwSolver.Result.NEED_MORE_INPUT -> Unit
                             AndroidMediaCodecHwSolver.Result.EOF -> {
                                 if (!lease.isStopRequested) {
