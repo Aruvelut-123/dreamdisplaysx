@@ -5,6 +5,7 @@ import com.dreamdisplaysx.api.media.player.FrameUploader
 import com.dreamdisplaysx.api.media.player.GpuTextureRef
 import com.dreamdisplaysx.api.media.player.RenderExecutor
 import com.dreamdisplaysx.media.player.pipeline.PlaybackClock
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -92,6 +93,31 @@ internal class FfmpegIncomingChannelTest {
         val session = newSession()
         assertFalse(session.promoteIncoming())
         assertFalse(session.promoteIncoming(), "a promote without a warm channel never becomes true")
+        session.cleanup()
+    }
+
+    @Test
+    fun `pauseNow and stopNow on an idle session do not throw`() {
+        val session = newSession()
+        session.pauseNow()
+        assertFalse(session.isPlaying)
+        session.stopNow()
+        assertFalse(session.isPlaying)
+        session.cleanup()
+    }
+
+    @Test
+    fun `repositionParked updates parked position including zero`() {
+        val session = newSession()
+        assertTrue(session.suspend(allowExternalProcess = true, retainBuffered = true))
+        assertTrue(session.isParked())
+
+        session.repositionParked(40_168_000_000L)
+        assertEquals(40_168_000_000L, session.parkedPositionNanos())
+
+        session.repositionParked(0L)
+        assertEquals(0L, session.parkedPositionNanos())
+
         session.cleanup()
     }
 }

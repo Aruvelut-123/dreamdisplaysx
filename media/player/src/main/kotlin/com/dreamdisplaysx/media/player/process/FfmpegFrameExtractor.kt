@@ -166,6 +166,7 @@ object FfmpegFrameExtractor {
 
         private val logger = DreamLog.of("FfmpegScrubSession")
 
+        @Volatile
         private var demuxer: FfmpegDemuxer? = null
         private var solver: AndroidMediaCodecHwSolver? = null
         private var codec: FfmpegCodec = FfmpegCodec.UNKNOWN
@@ -265,15 +266,17 @@ object FfmpegFrameExtractor {
         }
 
         /** 释放容器与解码器。可重复调用。 */
-        @Synchronized
         override fun close() {
-            runCatching { solver?.close() }
-            runCatching { demuxer?.close() }
-            solver = null
-            demuxer = null
-            codec = FfmpegCodec.UNKNOWN
-            srcWidth = 0
-            srcHeight = 0
+            demuxer?.requestAbort()
+            synchronized(this) {
+                runCatching { solver?.close() }
+                runCatching { demuxer?.close() }
+                solver = null
+                demuxer = null
+                codec = FfmpegCodec.UNKNOWN
+                srcWidth = 0
+                srcHeight = 0
+            }
         }
     }
 

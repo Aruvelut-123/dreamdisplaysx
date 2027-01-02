@@ -1279,8 +1279,10 @@ class MediaPlayer(
         pauseRequested.set(false)
         if (isPausedWarm()) {
             sessionManager.resume()
-            state.set(PlaybackState.PLAYING)
-            return
+            if (sessionManager.isPlaying) {
+                state.set(PlaybackState.PLAYING)
+                return
+            }
         }
         if (sessionManager.isPlaying) return
         val ss = streams ?: return
@@ -1370,29 +1372,37 @@ class MediaPlayer(
         // pipe can pace one more frame against a half-updated timeline while the seek is set up.
         clock.reset(target)
         val ss = streams ?: return
-        if (sessionManager.isPlaying) {
-            // In-place seek — for playing, warm-paused AND parked sessions: set_time works on
-            // paused libvlc players and preserves pause semantics. Seeking a warm-paused session
-            // used to freeze it (stopSession), which silently destroyed the session; the next
-            // play() then fell into doPlay's cold start at the seek target, which the user saw
-            // as "seeking creates a brand-new player". beginSeek's resume block only re-plays
-            // STOPPED/ENDED players, so a parked session stays parked at the new position.
-            if (!sessionManager.beginSeek(ss, target, lastQuality)) {
-                logger.warn("$debugLabel Seek to ${target / 1_000_000} ms fell back to a full stream restart.")
-                startStreams(ss, target)
-            } else {
-                // A warm-paused/parked session reads its position back from the park anchor
-                // (UI progress + resume position); keep it in step with the seek.
+        when {
+            sessionManager.isParked() -> {
+                // Parked (warm-paused or out of render distance): update the remembered
+                // position without waking or restarting the decoder. FfmpegSession.suspend()
+                // sets isPlaying=false, so falling into the dead-session branch caused an
+                // infinite seek loop whenever TimelineFollower synced a paused display.
                 sessionManager.repositionParked(target)
             }
-        } else {
-            // A dead session must not silently wait for a later play() to cold-start. Prime any
-            // restart already in flight, then restart immediately when the state is otherwise
-            // ready; this makes a seek deterministic even after a decoder stall or early EOS.
-            primedStartPositionNanos.set(target)
-            if (state.get() != PlaybackState.RESTARTING && !terminated.get()) {
-                logger.warn("$debugLabel Seek to ${target / 1_000_000} ms with a dead session; restarting at target.")
-                startStreams(ss, target)
+            sessionManager.isPlaying -> {
+                // In-place seek — for playing sessions.
+                if (!sessionManager.beginSeek(ss, target, lastQuality)) {
+                    logger.warn("$debugLabel Seek to ${target / 1_000_000} ms fell back to a full stream restart.")
+                    startStreams(ss, target)
+                } else {
+                    sessionManager.repositionParked(target)
+                }
+            }
+            pauseRequested.get() || state.get() == PlaybackState.PAUSED -> {
+                // Cold-paused: clock was reset to target above; record primed offset for the
+                // next play() without logging a bogus dead-session restart.
+                primedStartPositionNanos.set(target)
+            }
+            else -> {
+                // A dead session must not silently wait for a later play() to cold-start. Prime any
+                // restart already in flight, then restart immediately when the state is otherwise
+                // ready; this makes a seek deterministic even after a decoder stall or early EOS.
+                primedStartPositionNanos.set(target)
+                if (state.get() != PlaybackState.RESTARTING && !terminated.get()) {
+                    logger.warn("$debugLabel Seek to ${target / 1_000_000} ms with a dead session; restarting at target.")
+                    startStreams(ss, target)
+                }
             }
         }
         // The target is parked above so an in-flight restart and the UI both retain the requested

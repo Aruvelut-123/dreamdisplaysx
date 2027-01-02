@@ -28,12 +28,14 @@ import com.dreamdisplaysx.util.log.DreamLog
 import org.bytedeco.ffmpeg.avcodec.AVCodecParameters
 import org.bytedeco.ffmpeg.avcodec.AVPacket
 import org.bytedeco.ffmpeg.avformat.AVFormatContext
+import org.bytedeco.ffmpeg.avformat.AVIOInterruptCB
 import org.bytedeco.ffmpeg.avformat.AVStream
 import org.bytedeco.ffmpeg.avutil.AVDictionary
 import org.bytedeco.ffmpeg.global.avcodec
 import org.bytedeco.ffmpeg.global.avformat
 import org.bytedeco.ffmpeg.global.avutil
 import org.bytedeco.javacpp.BytePointer
+import org.bytedeco.javacpp.Pointer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -57,6 +59,25 @@ internal class FfmpegDemuxer(
     private val logger = DreamLog.of("FfmpegDemuxer")
 
     private val opened = AtomicBoolean(false)
+
+    private val aborted = AtomicBoolean(false)
+
+    @Volatile
+    private var abortToken: Long = 0L
+
+    /** 是否已收到中止请求。 */
+    val isAborted: Boolean get() = aborted.get()
+
+    /** 请求中止当前正在阻塞的 FFmpeg I/O（线程安全、非阻塞）。 */
+    fun requestAbort() {
+        aborted.set(true)
+    }
+
+    private fun releaseAbortToken() {
+        val tok = abortToken
+        abortToken = 0L
+        FfmpegAbortRegistry.unregister(tok)
+    }
 
     /** FFmpeg 输入上下文；`close()` 时用 `avformat_close_input` 释放。 */
     private var fmtCtx: AVFormatContext? = null
@@ -130,6 +151,10 @@ internal class FfmpegDemuxer(
             lastError = "blank url"
             return false
         }
+        if (aborted.get()) {
+            lastError = "aborted"
+            return false
+        }
         // The gate is "is any FFmpeg runtime loaded", NOT "is the MediaCodec
         // bridge available". Demuxing needs only the container/network layer, and
         // the desktop build has no MediaCodec at all — gating on it made
@@ -147,6 +172,11 @@ internal class FfmpegDemuxer(
                     lastError = "avformat_alloc_context returned null"
                     return false
                 }
+            val token = FfmpegAbortRegistry.register(aborted)
+            abortToken = token
+            val icb = ctx.interrupt_callback()
+            icb.callback(sharedInterruptCallback)
+            icb.opaque(OpaqueTokenPointer(token))
 
             // CDN 防盗链 + 清单协议白名单：两者都由 FfmpegNetworkPolicy 给出，理由见该类注释。
             // 白名单这条漏了，HLS/DASH 会在 demuxer 打开第一个分片时报
@@ -160,12 +190,17 @@ internal class FfmpegDemuxer(
             for ((key, value) in FfmpegNetworkPolicy.PROBE_OPTIONS) {
                 avutil.av_dict_set(opts, key, value, 0)
             }
+            // 网络读写超时，防止挂起连接无限期阻塞。
+            for ((key, value) in FfmpegNetworkPolicy.ioOptionsFor(url)) {
+                avutil.av_dict_set(opts, key, value, 0)
+            }
 
             val orc = avformat.avformat_open_input(ctx, url, null, opts)
             avutil.av_dict_free(opts)
             if (orc < 0) {
                 lastError = "avformat_open_input failed: ${ffErr(orc)}"
                 if (!ctx.isNull) avformat.avformat_close_input(ctx)
+                releaseAbortToken()
                 return false
             }
 
@@ -173,6 +208,7 @@ internal class FfmpegDemuxer(
             if (irc < 0) {
                 lastError = "avformat_find_stream_info failed: ${ffErr(irc)}"
                 avformat.avformat_close_input(ctx)
+                releaseAbortToken()
                 return false
             }
 
@@ -184,12 +220,14 @@ internal class FfmpegDemuxer(
                     ?: run {
                         lastError = "null AVStream at index $vsIdx"
                         avformat.avformat_close_input(ctx)
+                        releaseAbortToken()
                         return false
                     }
                 val vPar: AVCodecParameters = vStream.codecpar()
                     ?: run {
                         lastError = "null codecpar for video stream"
                         avformat.avformat_close_input(ctx)
+                        releaseAbortToken()
                         return false
                     }
 
@@ -212,6 +250,7 @@ internal class FfmpegDemuxer(
             } else {
                 lastError = "no video stream (av_find_best_stream=${ffErr(vsIdx)})"
                 avformat.avformat_close_input(ctx)
+                releaseAbortToken()
                 return false
             }
 
@@ -226,6 +265,7 @@ internal class FfmpegDemuxer(
                 ?: run {
                     lastError = "av_packet_alloc returned null"
                     avformat.avformat_close_input(ctx)
+                    releaseAbortToken()
                     return false
                 }
             fmtCtx = ctx
@@ -253,14 +293,17 @@ internal class FfmpegDemuxer(
     fun readVideoPacket(): Result {
         val ctx = fmtCtx
         val p = packet
-        if (!opened.get() || ctx == null || p == null) return Result.NOT_OPEN
+        if (aborted.get() || !opened.get() || ctx == null || p == null) return Result.NOT_OPEN
         return try {
             // 循环读到视频包为止；跳过的音频/字幕包必须 unref，否则泄漏 packet 缓冲。
             while (true) {
+                if (aborted.get()) return Result.NOT_OPEN
                 avcodec.av_packet_unref(p)
                 val rrc = avformat.av_read_frame(ctx, p)
                 if (rrc < 0) {
                     return when {
+                        // Must precede AVERROR_EOF: tls_mbedtls maps AVERROR_EXIT to 0 -> AVERROR_EOF.
+                        aborted.get() || rrc == AVERROR_EXIT_VALUE -> Result.NOT_OPEN
                         // AVERROR_EOF 是正常流结束（宏，不是函数）。
                         rrc == AVERROR_EOF_VALUE -> Result.EOF
                         else -> {
@@ -296,15 +339,18 @@ internal class FfmpegDemuxer(
     fun readPacket(): Result {
         val ctx = fmtCtx
         val p = packet
-        if (!opened.get() || ctx == null || p == null) return Result.NOT_OPEN
+        if (aborted.get() || !opened.get() || ctx == null || p == null) return Result.NOT_OPEN
         return try {
             // 循环而不是递归：连续遇到字幕/数据包时递归会堆栈增长，而直播源里
             // 这类包可能很密集。
             while (true) {
+                if (aborted.get()) return Result.NOT_OPEN
                 avcodec.av_packet_unref(p)
                 val rrc = avformat.av_read_frame(ctx, p)
                 if (rrc < 0) {
                     return when {
+                        // Must precede AVERROR_EOF: tls_mbedtls maps AVERROR_EXIT to 0 -> AVERROR_EOF.
+                        aborted.get() || rrc == AVERROR_EXIT_VALUE -> Result.NOT_OPEN
                         rrc == AVERROR_EOF_VALUE -> Result.EOF
                         else -> {
                             lastError = "av_read_frame failed: ${ffErr(rrc)}"
@@ -450,7 +496,11 @@ internal class FfmpegDemuxer(
 
     /** 释放全部 native 资源。可重复调用。 */
     override fun close() {
-        if (!opened.getAndSet(false) && fmtCtx == null) return
+        aborted.set(true)
+        if (!opened.getAndSet(false) && fmtCtx == null) {
+            releaseAbortToken()
+            return
+        }
         runCatching {
             packet?.let { avcodec.av_packet_free(it) }
             fmtCtx?.let { avformat.avformat_close_input(it) }
@@ -461,6 +511,7 @@ internal class FfmpegDemuxer(
         fmtCtx = null
         videoStreamIndex = -1
         clearAudioStream()
+        releaseAbortToken()
     }
 
     /**
@@ -603,13 +654,44 @@ internal class FfmpegDemuxer(
          * 但 `av_read_frame` 的返回值需要与它比较；每次调用函数比较即可，这里缓存其值
          * 以避免循环中反复跨界调用。
          */
-        private val AVERROR_EOF_VALUE: Int = avutil.AVERROR_EOF()
+        private val AVERROR_EOF_VALUE: Int by lazy { avutil.AVERROR_EOF() }
+
+        private val AVERROR_EXIT_VALUE: Int by lazy { avutil.AVERROR_EXIT() }
+
+        /** Non-owning pointer wrapper carrying a 31-bit registry token through `void*`. */
+        private class OpaqueTokenPointer(token: Long) : Pointer() {
+            init {
+                address = token
+            }
+        }
+
+        /**
+         * Shared process-wide `AVIOInterruptCB` callback.
+         *
+         * JavaCPP exposes only 10 static trampoline slots for `Callback_Pointer`, so all
+         * demuxers share this single rooted instance and identify themselves via `opaque`.
+         * `opaque` MUST stay nullable (`Pointer?`) so Kotlin never emits a null check that
+         * could throw across the C stack and abort the JVM.
+         */
+        private val sharedInterruptCallback: AVIOInterruptCB.Callback_Pointer by lazy {
+            object : AVIOInterruptCB.Callback_Pointer() {
+                override fun call(opaque: Pointer?): Int {
+                    return try {
+                        val token = opaque?.address() ?: 0L
+                        if (FfmpegAbortRegistry.isAborted(token)) 1 else 0
+                    } catch (_: Throwable) {
+                        0
+                    }
+                }
+            }
+        }
 
         /** 把 FFmpeg 负错误码渲染为可读字符串。 */
         private fun ffErr(rc: Int): String {
             val name = when (rc) {
                 avutil.AVERROR_EAGAIN() -> "EAGAIN"
                 avutil.AVERROR_EOF() -> "EOF"
+                AVERROR_EXIT_VALUE -> "EXIT"
                 avutil.AVERROR_EINVAL() -> "EINVAL"
                 avutil.AVERROR_ENOMEM() -> "ENOMEM"
                 else -> null

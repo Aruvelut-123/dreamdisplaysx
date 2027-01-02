@@ -154,12 +154,14 @@ internal class FfmpegAudioOutput(
         }.onFailure { logger.warn("{} DSP stage failed: {}", debugLabel, it.message) }
 
         if (!awaitLeadRoom(s)) {
+            if (!active || Thread.currentThread().isInterrupted) return
             logger.debug("{} pacing wait capped; writing anyway to avoid a stall", debugLabel)
         }
 
         var offset = 0
         var stalledNs = 0L
         while (offset < bytes) {
+            if (!active || Thread.currentThread().isInterrupted) return
             val room = AudioSinkPolicy.bytesAllowedNow(
                 writtenBytes = written,
                 playedBytes = s.playedBytes - playedBaseline,
@@ -170,7 +172,12 @@ internal class FfmpegAudioOutput(
             // condition already excludes, so 0 here means the queue is full.
             if (room <= 0) {
                 if (stalledNs >= PACING_MAX_WAIT_MS * 1_000_000L) break
-                runCatching { Thread.sleep(PACING_POLL_MS) }
+                try {
+                    Thread.sleep(PACING_POLL_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
                 stalledNs += PACING_POLL_MS * 1_000_000L
                 continue
             }
@@ -182,7 +189,12 @@ internal class FfmpegAudioOutput(
             }
             if (n == 0) {
                 if (stalledNs >= PACING_MAX_WAIT_MS * 1_000_000L) break
-                runCatching { Thread.sleep(PACING_POLL_MS) }
+                try {
+                    Thread.sleep(PACING_POLL_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
                 stalledNs += PACING_POLL_MS * 1_000_000L
                 continue
             }
@@ -210,13 +222,19 @@ internal class FfmpegAudioOutput(
         val start = System.nanoTime()
         var waitedNs = 0L
         while (true) {
+            if (!active || Thread.currentThread().isInterrupted) return false
             val queued = written - (s.playedBytes - playedBaseline)
             if (queued <= 0L) return true
             val wait = AudioSinkPolicy.waitNanos(written, s.playedBytes - playedBaseline, waitedNs)
             if (wait <= 0L) return true
             if (waitedNs >= PACING_MAX_WAIT_MS * 1_000_000L) return false
             val step = minOf(PACING_POLL_MS * 1_000_000L, wait)
-            runCatching { Thread.sleep(step / 1_000_000L) }
+            try {
+                Thread.sleep(step / 1_000_000L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
             waitedNs = System.nanoTime() - start
         }
     }
@@ -272,6 +290,11 @@ internal class FfmpegAudioOutput(
         written = 0L
         playedBaseline = s.playedBytes
         loggedFirstBlock = false
+    }
+
+    /** Marks this output inactive so any pacing wait exits immediately (non-blocking, any thread). */
+    fun abort() {
+        active = false
     }
 
     /** Releases the device. Repeat calls are safe. */

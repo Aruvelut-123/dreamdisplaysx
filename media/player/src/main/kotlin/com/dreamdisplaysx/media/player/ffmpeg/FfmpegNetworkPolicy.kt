@@ -111,6 +111,26 @@ internal object FfmpegNetworkPolicy {
         "probesize" to "1000000",
     )
 
+    /** 默认网络 I/O 读写超时（微秒）：15 秒，避免断流或挂起套接字无限阻塞 `av_read_frame`。 */
+    const val DEFAULT_RW_TIMEOUT_MICROS: Long = 15_000_000L
+
+    /**
+     * 针对网络协议返回 `rw_timeout` 字典项，防止底层 socket 无限期阻塞。
+     *
+     * 本地文件与非正超时返回空列表。
+     */
+    fun ioOptionsFor(
+        url: String,
+        rwTimeoutMicros: Long = DEFAULT_RW_TIMEOUT_MICROS,
+    ): List<Pair<String, String>> {
+        if (rwTimeoutMicros <= 0L) return emptyList()
+        return when (url.trim().substringBefore("://", "").lowercase()) {
+            "http", "https", "tcp", "tls", "rtmp", "rtmps", "rtsp", "rtsps" ->
+                listOf("rw_timeout" to rwTimeoutMicros.toString())
+            else -> emptyList()
+        }
+    }
+
     /**
      * 从 URL 的路径部分取出小写扩展名；没有扩展名返回空串。
      *

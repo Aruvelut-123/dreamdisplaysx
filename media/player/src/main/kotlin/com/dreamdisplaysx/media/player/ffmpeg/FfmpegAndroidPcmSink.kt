@@ -193,6 +193,7 @@ internal class FfmpegAndroidPcmSink(
         try {
             synchronized(trackLock) {
                 while (done < length) {
+                    if (!opened || track == null || Thread.currentThread().isInterrupted) break
                     val want = (length - done) / BYTES_PER_FRAME * BYTES_PER_FRAME
                     if (want <= 0) break
                     val n = (m.invoke(t, pcm, offset + done, want) as? Int) ?: -1
@@ -203,7 +204,12 @@ internal class FfmpegAndroidPcmSink(
                     if (n == 0) {
                         // 环满：短暂让出 CPU 而不是死等，超时后放弃本块剩余部分。
                         if (stalledNs >= WRITE_STALL_GIVE_UP_NS) break
-                        runCatching { Thread.sleep(WRITE_POLL_MS) }
+                        try {
+                            Thread.sleep(WRITE_POLL_MS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
                         stalledNs += WRITE_POLL_MS * 1_000_000L
                         continue
                     }

@@ -153,6 +153,7 @@ internal class FfmpegDesktopPcmSink(
         try {
             synchronized(lineLock) {
                 while (done < length) {
+                    if (!opened || line == null || Thread.currentThread().isInterrupted) break
                     val room = runCatching { ln.available() }.getOrDefault(0)
                     if (room > 0) {
                         // Whole frames only: a partial frame write would swap the
@@ -172,7 +173,12 @@ internal class FfmpegDesktopPcmSink(
                         )
                         break
                     }
-                    runCatching { Thread.sleep(WRITE_POLL_MS) }
+                    try {
+                        Thread.sleep(WRITE_POLL_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
                     stalledNs += WRITE_POLL_MS * 1_000_000L
                 }
                 written += done

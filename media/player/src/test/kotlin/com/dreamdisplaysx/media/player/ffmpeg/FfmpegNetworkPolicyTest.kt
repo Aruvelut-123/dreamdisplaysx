@@ -239,4 +239,32 @@ class FfmpegNetworkPolicyTest {
         // 「这个 URL 是不是清单」和「探测多久」纠缠在同一个断言里。
         assertFalse(FfmpegNetworkPolicy.PROBE_OPTIONS.any { it.first == "protocol_whitelist" })
     }
+
+    // ---------------------------------------------------------------- ioOptionsFor
+
+    @Test
+    fun `network schemes receive rw_timeout`() {
+        val expected = listOf("rw_timeout" to FfmpegNetworkPolicy.DEFAULT_RW_TIMEOUT_MICROS.toString())
+        for (url in listOf(
+            "http://example.com/v.mp4",
+            "https://example.com/v.mp4",
+            "HTTPS://example.com/v.mp4",
+            "tcp://example.com:8080",
+            "tls://example.com:443",
+            "rtmp://example.com/live/stream",
+            "rtmps://example.com/live/stream",
+            "rtsp://example.com/live/stream",
+            "rtsps://example.com/live/stream",
+        )) {
+            assertEquals(expected, FfmpegNetworkPolicy.ioOptionsFor(url), "expected rw_timeout for $url")
+        }
+    }
+
+    @Test
+    fun `local urls and non-positive timeout omit rw_timeout`() {
+        assertTrue(FfmpegNetworkPolicy.ioOptionsFor("file:///tmp/video.mp4").isEmpty())
+        assertTrue(FfmpegNetworkPolicy.ioOptionsFor("/tmp/video.mp4").isEmpty())
+        assertTrue(FfmpegNetworkPolicy.ioOptionsFor("https://example.com/v.mp4", rwTimeoutMicros = 0L).isEmpty())
+        assertTrue(FfmpegNetworkPolicy.ioOptionsFor("https://example.com/v.mp4", rwTimeoutMicros = -1L).isEmpty())
+    }
 }

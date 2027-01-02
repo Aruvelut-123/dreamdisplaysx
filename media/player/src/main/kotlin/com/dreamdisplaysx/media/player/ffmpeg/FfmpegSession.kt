@@ -13,8 +13,10 @@ import com.dreamdisplaysx.media.runtime.security.MediaHostGuard
 import com.dreamdisplaysx.util.log.DreamLog
 import org.bytedeco.ffmpeg.global.avcodec
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * FFmpeg 播放会话：解封装 → 解码 → 发布帧，把 [FfmpegDemuxer] 与
@@ -130,6 +132,14 @@ internal class FfmpegSession(
     /** 预热通道被取消 \/ 提升之后的判决位，阻止过期线程继续交付。 */
     private val incomingAborted = AtomicBoolean(true)
 
+    /** 预热通道的不可变快照元数据（供渲染线程安全读取，不触碰原生 demuxer）。 */
+    @Volatile
+    private var incomingSnapshotMeta: VideoSnapshotMeta? = null
+
+    /** 预热通道对应的线程租约。 */
+    @Volatile
+    private var incomingLease: NativeWorkerLease? = null
+
     /** 预热通道是否已经交付过至少一帧（决定它是否可被提升）。 */
     @Volatile
     private var incomingHasFrame: Boolean = false
@@ -197,16 +207,61 @@ internal class FfmpegSession(
 
     // ── 状态 ────────────────────────────────────────────────────────────────
 
+    private data class VideoSnapshotMeta(
+        val width: Int,
+        val height: Int,
+        val codecName: String,
+        val extradata: ByteArray?,
+    )
+
     private val released = AtomicBoolean(false)
     private val stopped = AtomicBoolean(true)
+
+    /**
+     * 仅保护轻量字段读写与租约交接；绝不在持有此锁时做网络 I/O、首帧等待或 `Thread.join()`。
+     */
+    private val stateLock = Any()
+
+    /**
+     * 保护单容器混流音频（[audioDemuxer] == null）的解码/排空与释放互斥。
+     * 绝不与 [stateLock] 嵌套获取，避免死锁。
+     */
+    private val muxedAudioLock = Any()
+
+    /** 会话代际号：每次起停/切换/seek 递增，用于拒绝过期操作。 */
+    private val sessionEpoch = AtomicLong(0L)
+
+    /** 正在 `open()` 或 `seekTo()` 中的解封装器集合，供异步中止及时唤醒阻塞 I/O。 */
+    private val activeOpeningDemuxers = ConcurrentHashMap.newKeySet<FfmpegDemuxer>()
+
+    private inline fun <T> trackOpening(dm: FfmpegDemuxer, block: () -> T): T {
+        activeOpeningDemuxers.add(dm)
+        return try {
+            block()
+        } finally {
+            activeOpeningDemuxers.remove(dm)
+        }
+    }
 
     /** 解码循环线程。每会话一条，串行访问 demuxer/solver。 */
     @Volatile
     private var decodeThread: Thread? = null
 
-    /** 当前 live（或回放）视频解码线程的独立停止标记，供 [stopLiveVideoOnly] 在不停音频的情况下通知退出。 */
+    /** 当前 live（或回放）视频解码线程租约。 */
     @Volatile
-    private var liveVideoStop: AtomicBoolean? = null
+    private var videoLease: NativeWorkerLease? = null
+
+    /** 当前独立音频线程租约。 */
+    @Volatile
+    private var audioLease: NativeWorkerLease? = null
+
+    /** 当前回放音频线程租约。 */
+    @Volatile
+    private var replayAudioLease: NativeWorkerLease? = null
+
+    /** 当前 live 流的不可变快照元数据（供渲染线程安全读取）。 */
+    @Volatile
+    private var videoSnapshotMeta: VideoSnapshotMeta? = null
 
     /**
      * 独立音频线程，仅在 [audioDemuxer] 非 null 时启动。
@@ -388,61 +443,108 @@ internal class FfmpegSession(
      * 返回 false 表示预热已经被取消（[incomingAborted]），调用方应丢弃 staged 纹理。
      */
     override fun promoteIncoming(): Boolean {
-        if (incomingAborted.get() || !incomingActive) return false
-        val newSolver = incomingSolver ?: return false
-        val newDemuxer = incomingDemuxer ?: return false
+        val warmLease: NativeWorkerLease
+        val warmDemuxer: FfmpegDemuxer
+        val warmSolver: AndroidMediaCodecHwSolver
+        val warmStreamSet: ActiveStreams?
+        val warmQuality: Int
+        val warmExpectedW: Int
+        val warmExpectedH: Int
+        val warmDiscardFloor: Long
+        val warmMeta: VideoSnapshotMeta?
+        val epoch: Long
 
-        // 1) 停掉旧 live 的**视频**解码线程并释放它的 solver \/ demuxer。
-        //    它仍攥着旧的 native 上下文，不先停就会在释放后继续解码。
-        //    不动音频与时钟：音频持续播放，时间轴不变。
-        stopLiveVideoOnly()
+        synchronized(stateLock) {
+            if (released.get() || stopped.get() || incomingAborted.get() || !incomingActive) return false
+            val l = incomingLease ?: return false
+            val s = incomingSolver ?: return false
+            val d = incomingDemuxer ?: return false
+            warmLease = l
+            warmDemuxer = d
+            warmSolver = s
+            warmStreamSet = incomingStreamSet
+            warmQuality = incomingQuality
+            warmExpectedW = incomingExpectedW
+            warmExpectedH = incomingExpectedH
+            warmDiscardFloor = incomingDiscardBeforeMicros
+            warmMeta = incomingSnapshotMeta
+            epoch = sessionEpoch.get()
 
-        // 2) 让预热线程退出（它属于「预热模式」，不能直接当成 live 的解码循环跑：
-        //    那条循环还要记 replayRing、算 fps、走 deliverFrame 的全套记账）。
-        //    它的 solver \/ demuxer 留下来给下面新开的 live 解码循环继续用。
-        incomingAborted.set(true)
-        val oldWarmThread = incomingThread
-        if (oldWarmThread != null && oldWarmThread !== Thread.currentThread()) {
-            runCatching { oldWarmThread.join(THREAD_JOIN_TIMEOUT_MS) }
+            incomingAborted.set(true)
+            incomingActive = false
+            incomingHasFrame = false
+            incomingLease = null
+            incomingThread = null
+            incomingSolver = null
+            incomingDemuxer = null
+            incomingStreamSet = null
+            incomingQuality = 0
+            incomingExpectedW = 0
+            incomingExpectedH = 0
+            incomingDiscardBeforeMicros = Long.MIN_VALUE
+            incomingSnapshotMeta = null
         }
-        incomingThread = null
 
-        // 3) 预热通道的 solver \/ demuxer 变成 live 的。
-        solver = newSolver
-        demuxer = newDemuxer
-        stopped.set(false)
+        // 1) 在锁外等待预热线程退出并转移原生资源所有权（不触发 onAbort，保持新 demuxer 打开）。
+        //    若超时未退出，lease 会自动中止并把关闭延后到线程退出时执行；live 视频不受影响。
+        if (!warmLease.tryTransferOwnership(PROMOTE_JOIN_TIMEOUT_MS)) {
+            logger.warn("{} promoteIncoming: warm thread did not exit in time; keeping live", debugLabel)
+            return false
+        }
 
-        // 4) surface 与 incomingSurface 交换引用：渲染线程此后 updateFrame 读到的就是
-        //    已经在显示新分辨率帧的那个面；旧 live 面成为备用（下一次质量切换用）。
-        val oldSurface = surface
-        surface = incomingSurface
-        incomingSurface = oldSurface
+        val prevVideoLease: NativeWorkerLease?
+        val newW: Int
+        val newH: Int
+        val newQuality: Int
+        val liveLease: NativeWorkerLease
+        val liveThread: Thread
+        synchronized(stateLock) {
+            if (released.get() || stopped.get() || sessionEpoch.get() != epoch) {
+                runCatching { warmSolver.close() }
+                runCatching { warmDemuxer.close() }
+                return false
+            }
 
-        // 5) 尺寸：把预热时的 expected 交出来，避免 updateFrame 看到
-        //    「新纹理尺寸！=老 expected」再清一次队列而丢帧。
-        expectedW = incomingExpectedW
-        expectedH = incomingExpectedH
+            // 2) 摘下旧 live 视频租约（稍后在锁外非阻塞中止，绝不阻塞渲染线程）。
+            prevVideoLease = videoLease
+            videoLease = null
+            decodeThread = null
 
-        // 6) 预热阶段的 seek 丢弃下限也交过去：新 live 循环接着丢到目标时刻为止。
-        discardBeforeMicros = incomingDiscardBeforeMicros
+            // 3) 交换 surface 与接管状态。
+            val oldSurface = surface
+            surface = incomingSurface
+            incomingSurface = oldSurface
 
-        incomingSolver = null
-        incomingDemuxer = null
-        incomingActive = false
-        incomingHasFrame = false
-        incomingExpectedW = 0
-        incomingExpectedH = 0
+            expectedW = warmExpectedW
+            expectedH = warmExpectedH
+            newW = expectedW
+            newH = expectedH
+            discardBeforeMicros = warmDiscardFloor
 
-        currentStreamSet = incomingStreamSet ?: currentStreamSet
-        currentQuality = incomingQuality
+            solver = warmSolver
+            demuxer = warmDemuxer
+            videoSnapshotMeta = warmMeta
+            currentStreamSet = warmStreamSet ?: currentStreamSet
+            currentQuality = warmQuality
+            newQuality = currentQuality
+            stopped.set(false)
 
-        // 7) 用预热好的 solver \/ demuxer 起一条正式的 live 解码循环。
-        startDecodeLoop()
-        playing = true
+            val built = buildLiveDecodeLoop(warmDemuxer, warmSolver, epoch)
+            liveLease = built.first
+            liveThread = built.second
+            videoLease = liveLease
+            decodeThread = liveThread
+            playing = true
+        }
+
+        liveThread.start()
+
+        // 4) 在锁外非阻塞地通知旧 live 视频线程退出并在其退出后自释放旧 solver/demuxer。
+        prevVideoLease?.stopAndClose(waitForThread = false, joinTimeoutMs = 0L)
 
         logger.info(
             "{} promoted incoming quality {} ({}x{})",
-            debugLabel, currentQuality, expectedW, expectedH,
+            debugLabel, newQuality, newW, newH,
         )
         return true
     }
@@ -467,35 +569,47 @@ internal class FfmpegSession(
         stopIncoming()
         stopPipeline(waitForThread = true)
 
-        currentStreamSet = streamSet
-        currentOffsetNanos = offsetNanos
-        currentQuality = lastQuality
-        stopped.set(false)
-        parked.set(false)
-        parkedPosition = -1L
-        replaying = false
-        bridgeEdgeNanos = Long.MAX_VALUE
-        replayRing.clear()
-        pcmRing.clear()
-        firstFrameFired = false
-        resetFirstFrameLatch()
-        clock.reset(offsetNanos)
+        val startEpoch: Long
+        synchronized(stateLock) {
+            if (released.get()) return false
+            startEpoch = sessionEpoch.incrementAndGet()
+            currentStreamSet = streamSet
+            currentOffsetNanos = offsetNanos
+            currentQuality = lastQuality
+            stopped.set(false)
+            parked.set(false)
+            parkedPosition = -1L
+            replaying = false
+            bridgeEdgeNanos = Long.MAX_VALUE
+            replayRing.clear()
+            pcmRing.clear()
+            firstFrameFired = false
+            resetFirstFrameLatch()
+            clock.reset(offsetNanos)
+        }
 
-         val url = streamSet.currentVideo.url
-         if (url.isBlank()) {
-             logger.warn("{} start: blank video url", debugLabel)
-             stopped.set(true)
-             return false
-         }
-         val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(url) }
-             .getOrElse { error -> 
-                 logger.warn("{} start: unsafe url {}: {}", debugLabel, url, error.message)
-                 return false
-             }
+        val url = streamSet.currentVideo.url
+        if (url.isBlank()) {
+            logger.warn("{} start: blank video url", debugLabel)
+            stopped.set(true)
+            return false
+        }
+        val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(url) }
+            .getOrElse { error ->
+                logger.warn("{} start: unsafe url {}: {}", debugLabel, url, error.message)
+                stopped.set(true)
+                return false
+            }
 
-         val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
-        if (!dm.open()) {
+        val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
+        val opened = trackOpening(dm) { dm.open() }
+        if (!opened) {
             logger.warn("{} demuxer open failed: {}", debugLabel, dm.lastError)
+            dm.close()
+            stopped.set(true)
+            return false
+        }
+        if (stopped.get() || released.get() || sessionEpoch.get() != startEpoch) {
             dm.close()
             return false
         }
@@ -518,6 +632,18 @@ internal class FfmpegSession(
             stopped.set(true)
             return false
         }
+        if (stopped.get() || released.get() || sessionEpoch.get() != startEpoch) {
+            sv.close()
+            dm.close()
+            return false
+        }
+
+        val snapshotMeta = VideoSnapshotMeta(
+            width = dm.videoWidth,
+            height = dm.videoHeight,
+            codecName = FfmpegDemuxer.codecName(dm.videoCodecId),
+            extradata = dm.videoExtradata(),
+        )
 
         // 起播偏移必须在这里落实：`av_seek_frame` 只能定位到目标之前的关键帧，
         // 所以还要记住目标时刻，让 [deliverFrame] 把关键帧到目标之间那段丢掉，
@@ -525,7 +651,7 @@ internal class FfmpegSession(
         // 偏移为 0 时不必 seek（open 之后本来就在开头）。
         if (offsetNanos > 0L) {
             val targetMicros = offsetNanos / 1_000L
-            if (dm.seekTo(targetMicros)) {
+            if (trackOpening(dm) { dm.seekTo(targetMicros) }) {
                 sv.flush()
                 discardBeforeMicros = targetMicros
             } else {
@@ -538,10 +664,30 @@ internal class FfmpegSession(
         } else {
             discardBeforeMicros = Long.MIN_VALUE
         }
+        if (stopped.get() || released.get() || sessionEpoch.get() != startEpoch) {
+            sv.close()
+            dm.close()
+            return false
+        }
 
+        val (audioDm, isSeparateAudio) = resolveAudioSource(streamSet, dm, offsetNanos, startEpoch)
+        val installed = synchronized(stateLock) {
+            if (stopped.get() || released.get() || sessionEpoch.get() != startEpoch) {
+                false
+            } else {
+                demuxer = dm
+                solver = sv
+                videoSnapshotMeta = snapshotMeta
+                true
+            }
+        }
+        if (!installed) {
+            if (isSeparateAudio) runCatching { audioDm.close() }
+            sv.close()
+            dm.close()
+            return false
+        }
 
-        demuxer = dm
-        solver = sv
         selection = FfmpegCodecScheduler.activeSelection ?: selection
         com.dreamdisplaysx.media.player.MediaPlayer.currentDecoder.set(selection.decoderName)
         logger.info(
@@ -552,13 +698,17 @@ internal class FfmpegSession(
 
         // 音频：源里有音频流、且本平台有 PCM 设备时才起。失败一律不致命——
         // 画面已经能出，把整条播放拖垮只为了声音是错误的取舍。
-        //
-        // DASH 把音频单独放一个 URL 时，主 demuxer 里根本没有音频流，
-        // 必须为它新开一个纯音频输入，否则 FFmpeg 模式下画面有声无音。
-        startAudio(resolveAudioSource(streamSet, dm, offsetNanos), offsetNanos)
+        startAudio(audioDm, isSeparateAudio, offsetNanos, startEpoch)
 
-        startDecodeLoop()
-        playing = true
+        if (!startDecodeLoop(dm, sv, startEpoch)) {
+            stopPipeline(waitForThread = true)
+            return false
+        }
+        synchronized(stateLock) {
+            if (!stopped.get() && !released.get() && sessionEpoch.get() == startEpoch) {
+                playing = true
+            }
+        }
 
         // 等首帧：起播是同步语义，没等到就当作失败，避免上层以为在播其实黑屏。
         val got = try {
@@ -567,8 +717,12 @@ internal class FfmpegSession(
             Thread.currentThread().interrupt()
             false
         }
-        if (!got) {
-            logger.error("{} first frame timeout ({}ms)", debugLabel, FIRST_FRAME_TIMEOUT_MS)
+        val succeeded = got && firstFrameFired && !stopped.get() && !released.get() &&
+            sessionEpoch.get() == startEpoch
+        if (!succeeded) {
+            if (!got) {
+                logger.error("{} first frame timeout ({}ms)", debugLabel, FIRST_FRAME_TIMEOUT_MS)
+            }
             stopPipeline(waitForThread = true)
             return false
         }
@@ -626,17 +780,18 @@ internal class FfmpegSession(
         streamSet: ActiveStreams,
         videoDemuxer: FfmpegDemuxer,
         offsetNanos: Long,
-    ): FfmpegDemuxer {
+        expectedEpoch: Long,
+    ): Pair<FfmpegDemuxer, Boolean> {
         if (!FfmpegAudioSourcePolicy.needsSeparateInput(
                 streamSet.currentVideo.url, streamSet.currentAudio.url,
                 videoDemuxer.audioStreamIndex >= 0,
-            )) return videoDemuxer
+            )) return videoDemuxer to false
 
         // 走到这里说明策略已判定「需要独立音频输入」，音频 URL 一定非空且不同于视频 URL。
         val audioUrl = streamSet.currentAudio.url
         val safeUrl = runCatching { MediaHostGuard.resolveSafeUrl(audioUrl) }.getOrElse {
             logger.warn("{} audio url rejected by host guard: {}", debugLabel, it.message)
-            return videoDemuxer
+            return videoDemuxer to false
         }
 
         val adm = FfmpegDemuxer(
@@ -645,32 +800,40 @@ internal class FfmpegSession(
             userAgent = USER_AGENT,
             audioOnly = true,
         )
-        if (!adm.open()) {
+        val opened = trackOpening(adm) { adm.open() }
+        if (!opened) {
             logger.warn("{} audio demuxer open failed: {}", debugLabel, adm.lastError)
             adm.close()
-            return videoDemuxer
+            return videoDemuxer to false
+        }
+        if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+            adm.close()
+            return videoDemuxer to false
         }
         if (adm.audioStreamIndex < 0) {
             logger.warn("{} audio url has no audio stream; playing silently", debugLabel)
             adm.close()
-            return videoDemuxer
+            return videoDemuxer to false
         }
         // 音频独立输入必须自己定位到播放位置，否则换轨后声音从 0 秒开始而画面在中段。
         if (offsetNanos > 0L) {
             val targetMicros = offsetNanos / 1_000L
-            if (!adm.seekTo(targetMicros)) {
+            if (!trackOpening(adm) { adm.seekTo(targetMicros) }) {
                 logger.warn(
                     "{} audio seek to {}ns failed ({}); audio will start from the top",
                     debugLabel, offsetNanos, adm.lastError,
                 )
             }
         }
-        audioDemuxer = adm
+        if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+            adm.close()
+            return videoDemuxer to false
+        }
         logger.info(
             "{} audio uses a separate input ({} track(s), {}ns offset)",
             debugLabel, adm.audioTrackCount(), offsetNanos,
         )
-        return adm
+        return adm to true
     }
 
     /**
@@ -685,18 +848,29 @@ internal class FfmpegSession(
      * 之所以把四条全部按「静音」处理而不是按失败处理：画面已经能出了，为了
      * 声音把整条播放判定为失败，用户看到的是黑屏而不是无声，那是更糟的结果。
      */
-    private fun startAudio(dm: FfmpegDemuxer, offsetNanos: Long) {
+    private fun startAudio(
+        dm: FfmpegDemuxer,
+        isSeparateInput: Boolean,
+        offsetNanos: Long,
+        expectedEpoch: Long,
+    ) {
         stopAudio()
         audioPacketsRead = 0L
         audioPlayedNanos = 0L
 
+        if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+            if (isSeparateInput) runCatching { dm.close() }
+            return
+        }
         if (dm.audioStreamIndex < 0) {
             logger.debug("{} source has no audio stream", debugLabel)
+            if (isSeparateInput) runCatching { dm.close() }
             return
         }
         val par = dm.audioCodecParameters
         if (par == null) {
             logger.warn("{} audio stream present but codecpar is null", debugLabel)
+            if (isSeparateInput) runCatching { dm.close() }
             return
         }
 
@@ -708,6 +882,7 @@ internal class FfmpegSession(
                 debugLabel,
             )
             out.close()
+            if (isSeparateInput) runCatching { dm.close() }
             return
         }
 
@@ -716,6 +891,7 @@ internal class FfmpegSession(
             logger.warn("{} audio decoder failed to open: {}", debugLabel, decoder.lastError)
             decoder.close()
             out.close()
+            if (isSeparateInput) runCatching { dm.close() }
             return
         }
 
@@ -723,67 +899,120 @@ internal class FfmpegSession(
             logger.warn("{} audio device failed to open; playing silently", debugLabel)
             decoder.close()
             out.close()
+            if (isSeparateInput) runCatching { dm.close() }
             return
         }
 
-        audioDecoder = decoder
-        audioOutput = out
+        if (!isSeparateInput) {
+            var stale = false
+            synchronized(muxedAudioLock) {
+                if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+                    stale = true
+                } else {
+                    audioDecoder = decoder
+                    audioOutput = out
+                    if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+                        audioDecoder = null
+                        audioOutput = null
+                        stale = true
+                    }
+                }
+            }
+            if (stale) {
+                runCatching { decoder.close() }
+                runCatching { out.close() }
+                return
+            }
+            logger.info(
+                "{} audio started: {} {}Hz/{}ch -> {}Hz stereo, at {}ns",
+                debugLabel, decoder.sourceCodec, decoder.sourceSampleRate, decoder.sourceChannels,
+                FfmpegAudioDecoder.TARGET_RATE, offsetNanos,
+            )
+            return
+        }
+
+        // DASH 分离源：音频来自独立输入，必须开一条线程专门读它，并受 NativeWorkerLease 托管。
+        val lease = NativeWorkerLease(
+            name = "audio-$debugLabel",
+            onAbort = {
+                dm.requestAbort()
+                out.abort()
+            },
+            closeResources = {
+                runCatching { decoder.close() }
+                runCatching { out.close() }
+                runCatching { dm.close() }
+            },
+        )
+        val thread = Thread({
+            try {
+                audioDecodeLoop(lease, dm, decoder, out)
+            } catch (t: Throwable) {
+                logger.error("{} audio thread threw {}: {}", debugLabel, t::class.simpleName, t.message)
+            } finally {
+                lease.onWorkerExit()
+            }
+        }, "MediaPlayer-ffmpeg-audio-$debugLabel")
+        thread.isDaemon = true
+        lease.attachThread(thread)
+
+        val installed = synchronized(stateLock) {
+            if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+                false
+            } else {
+                audioDemuxer = dm
+                audioDecoder = decoder
+                audioOutput = out
+                audioLease = lease
+                audioThread = thread
+                true
+            }
+        }
+        if (!installed) {
+            runCatching { decoder.close() }
+            runCatching { out.close() }
+            runCatching { dm.close() }
+            return
+        }
+        thread.start()
         logger.info(
             "{} audio started: {} {}Hz/{}ch -> {}Hz stereo, at {}ns",
             debugLabel, decoder.sourceCodec, decoder.sourceSampleRate, decoder.sourceChannels,
             FfmpegAudioDecoder.TARGET_RATE, offsetNanos,
         )
-
-        // DASH 分离源：音频来自独立输入，必须开一条线程专门读它。
-        // 主解码线程只负责视频输入，两路网络读互不阻塞。
-        // 不同 FfmpegDemuxer 实例持有各自的 AVFormatContext / packet，并发安全。
-        if (dm !== demuxer) startAudioThread(dm)
-    }
-
-    /** 起独立音频线程：读音频包 → 解码 → 送设备。仅在 [audioDemuxer] 非 null 时启动。 */
-    private fun startAudioThread(dm: FfmpegDemuxer) {
-        stopAudioThread(waitForThread = true)
-        val thread = Thread({
-            try {
-                audioDecodeLoop(dm)
-            } catch (t: Throwable) {
-                logger.error("{} audio thread threw {}: {}", debugLabel, t::class.simpleName, t.message)
-            }
-        }, "MediaPlayer-ffmpeg-audio-$debugLabel")
-        thread.isDaemon = true
-        audioThread = thread
-        thread.start()
     }
 
     /**
      * 独立音频读取循环。纯音频输入里每个包都是音频包，所以只处理
      * [FfmpegDemuxer.Result.AUDIO_PACKET_READY]；EOF 正常结束，ERROR 上报后静默退出。
      */
-    private fun audioDecodeLoop(dm: FfmpegDemuxer) {
-        if (audioDecoder == null || audioOutput == null) return
-        while (!stopped.get() && !released.get()) {
+    private fun audioDecodeLoop(
+        lease: NativeWorkerLease,
+        dm: FfmpegDemuxer,
+        decoder: FfmpegAudioDecoder,
+        out: FfmpegAudioOutput,
+    ) {
+        while (!lease.isStopRequested && !stopped.get() && !released.get()) {
             when (val r = dm.readPacket()) {
-                FfmpegDemuxer.Result.AUDIO_PACKET_READY -> handleAudioPacket(dm)
+                FfmpegDemuxer.Result.AUDIO_PACKET_READY -> {
+                    if (lease.isStopRequested || stopped.get() || released.get()) return
+                    handleAudioPacketWith(dm, decoder, out)
+                }
                 FfmpegDemuxer.Result.EOF -> {
-                    drainAudio()
+                    if (!lease.isStopRequested && !stopped.get() && !released.get()) {
+                        drainAudioWith(decoder, out)
+                    }
                     return
                 }
                 FfmpegDemuxer.Result.ERROR -> {
-                    logger.warn("{} audio demux error: {}", debugLabel, dm.lastError)
+                    if (!lease.isStopRequested && !stopped.get() && !released.get()) {
+                        logger.warn("{} audio demux error: {}", debugLabel, dm.lastError)
+                    }
                     return
                 }
                 FfmpegDemuxer.Result.NOT_OPEN -> return
                 else -> continue // PACKET_READY/SKIP 不会出现在纯音频输入里
             }
-        }
-    }
-
-    /** 停止独立音频线程。在关闭音频设备/解码器之前必须先调用，避免用到已释放的 native 上下文。 */
-    private fun stopAudioThread(waitForThread: Boolean) {
-        val t = audioThread
-        audioThread = null
-        if (waitForThread && t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
         }
     }
 
@@ -793,9 +1022,11 @@ internal class FfmpegSession(
      * 解码器可能吞下若干包才吐一帧（AAC 的帧长与包长不严格对应），所以没有输出
      * 是常态而不是异常，这里不写日志。
      */
-    private fun handleAudioPacket(dm: FfmpegDemuxer) {
-        val decoder = audioDecoder ?: return
-        val out = audioOutput ?: return
+    private fun handleAudioPacketWith(
+        dm: FfmpegDemuxer,
+        decoder: FfmpegAudioDecoder,
+        out: FfmpegAudioOutput,
+    ) {
         val pkt = dm.rawPacket() ?: return
         val size = dm.packetSize()
         if (size <= 0) return
@@ -807,16 +1038,20 @@ internal class FfmpegSession(
         if (!replaying) pcmRing.append(decoded.bytes, decoded.bytes.size)
     }
 
+    /** 单容器混流音频路径：在 [muxedAudioLock] 下串行访问 [audioDecoder]/[audioOutput]。 */
+    private fun handleMuxedAudioPacket(lease: NativeWorkerLease, dm: FfmpegDemuxer) {
+        synchronized(muxedAudioLock) {
+            if (lease.isStopRequested || stopped.get() || released.get()) return
+            val decoder = audioDecoder ?: return
+            val out = audioOutput ?: return
+            handleAudioPacketWith(dm, decoder, out)
+        }
+    }
+
     /**
      * 流结束时排空音频解码器。
-     *
-     * 解码器内部会缓冲若干包（AAC 通常是 1-2 帧），不 flush 就会丢掉最后
-     * 几十毫秒的声音。与视频不同，这里不需要「等设备播完」——设备自己会把
-     * 已写入的音频播出去，而视频的 EOS 由渲染侧决定。
      */
-    private fun drainAudio() {
-        val decoder = audioDecoder ?: return
-        val out = audioOutput ?: return
+    private fun drainAudioWith(decoder: FfmpegAudioDecoder, out: FfmpegAudioOutput) {
         runCatching {
             val tail = decoder.flush()
             if (tail != null) {
@@ -832,52 +1067,139 @@ internal class FfmpegSession(
         }
     }
 
+    /** 单容器混流音频排空路径。 */
+    private fun drainMuxedAudio(lease: NativeWorkerLease) {
+        synchronized(muxedAudioLock) {
+            if (lease.isStopRequested || stopped.get() || released.get()) return
+            val decoder = audioDecoder ?: return
+            val out = audioOutput ?: return
+            drainAudioWith(decoder, out)
+        }
+    }
+
     /** 释放音频通路。可重复调用。 */
     private fun stopAudio() {
-        // 顺序不能反：解码线程正在 `decode()` 里持有 AVCodecContext，先 close 就是释放后使用。
-        stopAudioThread(waitForThread = true)
-        runCatching { audioDecoder?.close() }
-        runCatching { audioOutput?.close() }
-        audioDecoder = null
-        audioOutput = null
+        val prevAudioLease: NativeWorkerLease?
+        val prevReplayAudio: NativeWorkerLease?
+        val orphanAudioDemuxer: FfmpegDemuxer?
+        val muxedDec: FfmpegAudioDecoder?
+        val muxedOut: FfmpegAudioOutput?
+
+        synchronized(stateLock) {
+            prevAudioLease = audioLease
+            audioLease = null
+            prevReplayAudio = replayAudioLease
+            replayAudioLease = null
+            audioThread = null
+            orphanAudioDemuxer = if (prevAudioLease == null) audioDemuxer else null
+            audioDemuxer = null
+            muxedDec = if (prevAudioLease == null) audioDecoder else null
+            muxedOut = if (prevAudioLease == null && prevReplayAudio == null) audioOutput else null
+            audioDecoder = null
+            audioOutput = null
+        }
+
+        prevAudioLease?.signalStop()
+        prevReplayAudio?.signalStop()
+        muxedOut?.abort()
+
+        prevAudioLease?.let {
+            if (!it.stopAndClose(waitForThread = true, THREAD_JOIN_TIMEOUT_MS)) {
+                logger.warn("{} audio worker {} outlived join timeout; close deferred to worker exit", debugLabel, it.name)
+            }
+        }
+        prevReplayAudio?.let {
+            if (!it.stopAndClose(waitForThread = true, THREAD_JOIN_TIMEOUT_MS)) {
+                logger.warn("{} replay audio worker {} outlived join timeout; close deferred to worker exit", debugLabel, it.name)
+            }
+        }
+        if (muxedDec != null || muxedOut != null) {
+            synchronized(muxedAudioLock) {
+                runCatching { muxedDec?.close() }
+                runCatching { muxedOut?.close() }
+            }
+        }
+        runCatching { orphanAudioDemuxer?.close() }
+    }
+
+    /** 构建 live 解码循环及其 [NativeWorkerLease]（不启动线程，供 [startDecodeLoop] 与 [promoteIncoming] 共用）。 */
+    private fun buildLiveDecodeLoop(
+        dm: FfmpegDemuxer,
+        initialSolver: AndroidMediaCodecHwSolver,
+        expectedEpoch: Long,
+    ): Pair<NativeWorkerLease, Thread> {
+        val solverRef = AtomicReference<AndroidMediaCodecHwSolver?>(initialSolver)
+        val lease = NativeWorkerLease(
+            name = "video-$debugLabel",
+            onAbort = {
+                // 不在这里 abort audioOutput：质量切换 promoteIncoming 会退役旧视频线程，
+                // 真正的全停（stopPipeline/pauseNow/stopNow）会显式 abort 音频输出。
+                dm.requestAbort()
+            },
+            closeResources = {
+                runCatching { solverRef.getAndSet(null)?.close() }
+                runCatching { dm.close() }
+            },
+        )
+        val thread = Thread({
+            try {
+                decodeLoop(lease, dm, solverRef, expectedEpoch)
+            } catch (t: Throwable) {
+                // 绝不让异常穿透到线程默认处理器：那会把整条播放静默掐断而没有日志。
+                logger.error("{} decode loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
+                if (!lease.isStopRequested && !stopped.get() && !released.get() &&
+                    sessionEpoch.get() == expectedEpoch
+                ) {
+                    onStreamEnd(t.message ?: "ffmpeg decode failed", false)
+                }
+            } finally {
+                lease.onWorkerExit()
+            }
+        }, "MediaPlayer-ffmpeg-$debugLabel")
+        thread.isDaemon = true
+        lease.attachThread(thread)
+        return lease to thread
     }
 
     /**
      * 起解码线程。
      *
      * 线程体是「读包 → 送解码 → 交付帧」的紧循环。三种结束方式：EOF（正常结束）、
-     * 错误（上报给上层）、以及 [stopPipeline] 把 [stopped] 置位（静默退出）。
+     * 错误（上报给上层）、以及 [stopPipeline] 中止租约（静默退出）。
      */
-    private fun startDecodeLoop() {
-        val stopFlag = AtomicBoolean(false)
-        liveVideoStop = stopFlag
-        val thread = Thread({
-            try {
-                decodeLoop(stopFlag)
-            } catch (t: Throwable) {
-                // 绝不让异常穿透到线程默认处理器：那会把整条播放静默掐断而没有日志。
-                logger.error("{} decode loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
-                if (!stopFlag.get() && !stopped.get() && !released.get()) {
-                    onStreamEnd(t.message ?: "ffmpeg decode failed", false)
-                }
+    private fun startDecodeLoop(
+        dm: FfmpegDemuxer,
+        initialSolver: AndroidMediaCodecHwSolver,
+        expectedEpoch: Long,
+    ): Boolean {
+        val (lease, thread) = buildLiveDecodeLoop(dm, initialSolver, expectedEpoch)
+        val installed = synchronized(stateLock) {
+            if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+                false
+            } else {
+                videoLease = lease
+                decodeThread = thread
+                true
             }
-        }, "MediaPlayer-ffmpeg-$debugLabel")
-        thread.isDaemon = true
-        decodeThread = thread
+        }
+        if (!installed) {
+            return false
+        }
         thread.start()
+        return true
     }
 
-    private fun decodeLoop(stopFlag: AtomicBoolean) {
-        val dm = demuxer ?: return
-        val sv = solver ?: return
-        while (!stopFlag.get() && !stopped.get() && !released.get()) {
-            // readPacket() rather than readVideoPacket(): a demuxer with one
-            // reader is what keeps the two decoders serialised, and it is the
-            // only way the audio side ever sees a packet. readVideoPacket()
-            // would silently `unref` every audio packet, which is exactly the
-            // bug this change exists to fix.
+    private fun decodeLoop(
+        lease: NativeWorkerLease,
+        dm: FfmpegDemuxer,
+        solverRef: AtomicReference<AndroidMediaCodecHwSolver?>,
+        expectedEpoch: Long,
+    ) {
+        var sv = solverRef.get() ?: return
+        while (!lease.isStopRequested && !stopped.get() && !released.get()) {
             when (val r = dm.readPacket()) {
                 FfmpegDemuxer.Result.PACKET_READY -> {
+                    if (lease.isStopRequested || stopped.get() || released.get()) return
                     val view = dm.packetView() ?: continue
                     val size = dm.packetSize()
                     val pts = dm.packetPtsMicros()
@@ -886,42 +1208,67 @@ internal class FfmpegSession(
                         AndroidMediaCodecHwSolver.Result.FRAME_READY ->
                             // 用帧自己的 PTS，而不是刚送进去那个包的 PTS：B 帧重排后两者不同序，
                             // 拿输入包的时间戳会让显示时刻算错（画面抖动 / 显示同步失效）。
-                            deliverFrame(sv, sv.lastFramePtsMicros)
+                            deliverFrame(lease, sv, sv.lastFramePtsMicros)
                         AndroidMediaCodecHwSolver.Result.NEED_MORE_INPUT -> Unit // 常态，继续送包
                         AndroidMediaCodecHwSolver.Result.EOF -> {
+                            if (lease.isStopRequested || stopped.get() || released.get() ||
+                                sessionEpoch.get() != expectedEpoch
+                            ) return
                             finishNormally()
                             return
                         }
                         AndroidMediaCodecHwSolver.Result.ERROR -> {
-                            // 解码器出错先尝试降级：这就是选择器真正救场的地方。
-                            if (tryDecodeFallback(sv)) continue
+                            if (lease.isStopRequested || stopped.get() || released.get() ||
+                                sessionEpoch.get() != expectedEpoch
+                            ) return
+                            // 解码器出错先尝试降级：更新局部 sv 引用，绝不能继续用已关闭的旧实例。
+                            val replacement = tryDecodeFallback(lease, dm, sv, solverRef)
+                            if (replacement != null) {
+                                sv = replacement
+                                continue
+                            }
+                            if (lease.isStopRequested || stopped.get() || released.get() ||
+                                sessionEpoch.get() != expectedEpoch
+                            ) return
                             logger.error("{} decode error: {}", debugLabel, sv.lastError)
                             finishWithError(sv.lastError.ifBlank { "ffmpeg decode error" })
                             return
                         }
                         AndroidMediaCodecHwSolver.Result.NOT_OPEN -> {
+                            if (lease.isStopRequested || stopped.get() || released.get() ||
+                                sessionEpoch.get() != expectedEpoch
+                            ) return
                             finishWithError("decoder closed unexpectedly")
                             return
                         }
                     }
                 }
-                // 音频包：交给音频解码器。这条分支不需要 continue 特判，循环本身就会
-                // 继续读下一个包，A/V 因此天然交替推进（音轨比视频短是常态，那时这里
-                // 只是不再有音频包可读，视频照常解码）。
-                FfmpegDemuxer.Result.AUDIO_PACKET_READY -> handleAudioPacket(dm)
+                // 音频包：交给音频解码器。
+                FfmpegDemuxer.Result.AUDIO_PACKET_READY -> handleMuxedAudioPacket(lease, dm)
                 FfmpegDemuxer.Result.EOF -> {
-                    // 音频来自独立输入时，排空由音频线程自己负责：两处都 drain 会让
-                    // 两条线程同时进 FfmpegAudioDecoder.flush()，那是 native 上下文并发访问。
-                    if (audioDemuxer == null) drainAudio()
+                    if (lease.isStopRequested || stopped.get() || released.get() ||
+                        sessionEpoch.get() != expectedEpoch
+                    ) return
+                    // 音频来自独立输入时，排空由音频线程自己负责。
+                    if (audioDemuxer == null) drainMuxedAudio(lease)
+                    if (lease.isStopRequested || stopped.get() || released.get() ||
+                        sessionEpoch.get() != expectedEpoch
+                    ) return
                     finishNormally()
                     return
                 }
                 FfmpegDemuxer.Result.ERROR -> {
+                    if (lease.isStopRequested || stopped.get() || released.get() ||
+                        sessionEpoch.get() != expectedEpoch
+                    ) return
                     logger.warn("{} demux error: {}", debugLabel, dm.lastError)
                     finishWithError(dm.lastError.ifBlank { "ffmpeg demux error" })
                     return
                 }
                 FfmpegDemuxer.Result.NOT_OPEN -> {
+                    if (lease.isStopRequested || stopped.get() || released.get() ||
+                        sessionEpoch.get() != expectedEpoch
+                    ) return
                     finishWithError("demuxer closed unexpectedly")
                     return
                 }
@@ -930,15 +1277,22 @@ internal class FfmpegSession(
     }
 
     /** 回放阶段：把快照包喂给解码器并交付帧，包耗尽后保持最后一帧等待直播接入。 */
-    private fun startReplayDecodeLoop(sv: AndroidMediaCodecHwSolver, content: ReplaySnapshot.Content) {
-        val stopFlag = AtomicBoolean(false)
-        liveVideoStop = stopFlag
+    private fun startReplayDecodeLoop(
+        sv: AndroidMediaCodecHwSolver,
+        content: ReplaySnapshot.Content,
+        expectedEpoch: Long,
+    ): Boolean {
+        val lease = NativeWorkerLease(
+            name = "replay-video-$debugLabel",
+            onAbort = {},
+            closeResources = { runCatching { sv.close() } },
+        )
         val thread = Thread({
             try {
                 val packets = content.packets
                 var buf: ByteBuffer? = null
                 for (p in packets) {
-                    if (stopFlag.get() || stopped.get() || released.get()) return@Thread
+                    if (lease.isStopRequested || stopped.get() || released.get()) return@Thread
                     val size = p.data.size
                     var b = buf
                     if (b == null || b.capacity() < size) {
@@ -950,16 +1304,18 @@ internal class FfmpegSession(
                     b.flip()
                     when (sv.decode(b, size, p.ptsMicros)) {
                         AndroidMediaCodecHwSolver.Result.FRAME_READY ->
-                            deliverFrame(sv, sv.lastFramePtsMicros)
+                            deliverFrame(lease, sv, sv.lastFramePtsMicros)
                         AndroidMediaCodecHwSolver.Result.ERROR -> {
-                            logger.warn("{} replay decode error: {}", debugLabel, sv.lastError)
+                            if (!lease.isStopRequested && !stopped.get() && !released.get()) {
+                                logger.warn("{} replay decode error: {}", debugLabel, sv.lastError)
+                            }
                             return@Thread
                         }
                         else -> Unit
                     }
                 }
                 // 快照播完：保持画面，不做 EOS 上报——直播接入由 attachLiveAfterReplay 负责。
-                while (!stopFlag.get() && !stopped.get() && !released.get()) {
+                while (!lease.isStopRequested && !stopped.get() && !released.get()) {
                     try {
                         Thread.sleep(50L)
                     } catch (_: InterruptedException) {
@@ -969,17 +1325,35 @@ internal class FfmpegSession(
                 }
             } catch (t: Throwable) {
                 logger.warn("{} replay loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
+            } finally {
+                lease.onWorkerExit()
             }
         }, "MediaPlayer-ffmpeg-replay-$debugLabel")
         thread.isDaemon = true
-        decodeThread = thread
+        lease.attachThread(thread)
+
+        val installed = synchronized(stateLock) {
+            if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+                false
+            } else {
+                videoLease = lease
+                decodeThread = thread
+                true
+            }
+        }
+        if (!installed) {
+            runCatching { sv.close() }
+            return false
+        }
         thread.start()
+        return true
     }
 
     /** 回放阶段的声音：把卸载时抓到的解码 PCM 直接写进输出设备。 */
-    private fun startReplayAudio(audioPcm: ByteArray?, startNanos: Long) {
+    private fun startReplayAudio(audioPcm: ByteArray?, startNanos: Long, expectedEpoch: Long) {
         stopAudio()
         if (audioPcm == null || audioPcm.isEmpty()) return
+        if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) return
         val out = FfmpegAudioOutput(debugLabel, dspStage)
         if (!out.hasDevice) {
             out.close()
@@ -989,17 +1363,38 @@ internal class FfmpegSession(
             out.close()
             return
         }
-        audioOutput = out
+        val lease = NativeWorkerLease(
+            name = "replay-audio-$debugLabel",
+            onAbort = { out.abort() },
+            closeResources = { runCatching { out.close() } },
+        )
         val thread = Thread({
             try {
                 // write() 内部已按设备节奏分块并阻塞到写完，整块交给它即可。
                 out.write(audioPcm, audioPcm.size)
             } catch (t: Throwable) {
                 logger.debug("{} replay audio ended: {}", debugLabel, t.message)
+            } finally {
+                lease.onWorkerExit()
             }
         }, "MediaPlayer-ffmpeg-replay-audio-$debugLabel")
         thread.isDaemon = true
-        audioThread = thread
+        lease.attachThread(thread)
+
+        val installed = synchronized(stateLock) {
+            if (stopped.get() || released.get() || sessionEpoch.get() != expectedEpoch) {
+                false
+            } else {
+                audioOutput = out
+                replayAudioLease = lease
+                audioThread = thread
+                true
+            }
+        }
+        if (!installed) {
+            runCatching { out.close() }
+            return
+        }
         thread.start()
     }
 
@@ -1024,16 +1419,23 @@ internal class FfmpegSession(
      *
      * @return true 表示已经换到新后端并可以继续循环；false 表示无可降级
      */
-    private fun tryDecodeFallback(sv: AndroidMediaCodecHwSolver): Boolean {
-        val dm = demuxer ?: return false
+    private fun tryDecodeFallback(
+        lease: NativeWorkerLease,
+        dm: FfmpegDemuxer,
+        sv: AndroidMediaCodecHwSolver,
+        solverRef: AtomicReference<AndroidMediaCodecHwSolver?>,
+    ): AndroidMediaCodecHwSolver? {
+        if (lease.isStopRequested || stopped.get() || released.get()) return null
         val codec = FfmpegCodec.fromName(FfmpegDemuxer.codecName(dm.videoCodecId))
-        val current = FfmpegCodecScheduler.activeSelection ?: return false
-        val next = FfmpegCodecScheduler.reportFailure(current, sv.lastError) ?: return false
+        val current = FfmpegCodecScheduler.activeSelection ?: return null
+        val next = FfmpegCodecScheduler.reportFailure(current, sv.lastError) ?: return null
         logger.warn(
             "{} switching decoder backend to '{}' after failure",
             debugLabel, next.decoderName,
         )
+        solverRef.set(null)
         sv.close()
+        if (lease.isStopRequested || stopped.get() || released.get()) return null
         val replacement = AndroidMediaCodecHwSolver(
             width = dm.videoWidth,
             height = dm.videoHeight,
@@ -1043,12 +1445,16 @@ internal class FfmpegSession(
         if (!replacement.open(dm.videoExtradata())) {
             logger.warn("{} replacement backend '{}' failed: {}", debugLabel, next.decoderName, replacement.lastError)
             replacement.close()
-            return false
+            return null
+        }
+        if (lease.isStopRequested || stopped.get() || released.get()) {
+            replacement.close()
+            return null
         }
         // 新解码器必须从关键帧起步：此刻 demuxer 停在中间，直接喂包会一直解不出帧
         // （非关键帧缺少参考帧）。回到当前播放位置之前的关键帧重新解。
         val resumeAtMicros = currentPacingNanos() / 1_000L
-        if (resumeAtMicros > 0L && dm.seekTo(resumeAtMicros)) {
+        if (resumeAtMicros > 0L && trackOpening(dm) { dm.seekTo(resumeAtMicros) }) {
             replacement.flush()
             discardBeforeMicros = resumeAtMicros
         } else if (resumeAtMicros > 0L) {
@@ -1057,10 +1463,17 @@ internal class FfmpegSession(
                 debugLabel, resumeAtMicros, dm.lastError,
             )
         }
-        solver = replacement
+        if (lease.isStopRequested || stopped.get() || released.get()) {
+            replacement.close()
+            return null
+        }
+        solverRef.set(replacement)
+        synchronized(stateLock) {
+            if (videoLease === lease) solver = replacement
+        }
         com.dreamdisplaysx.media.player.MediaPlayer.currentDecoder.set(next.decoderName)
         logger.info("{} decoder backend now '{}' (codec {})", debugLabel, next.decoderName, codec)
-        return true
+        return replacement
     }
 
     /**
@@ -1070,7 +1483,8 @@ internal class FfmpegSession(
      * [expectedW]/[expectedH]（渲染线程的纹理尺寸）缩放，而不是解码尺寸——
      * 否则 4K 源在 1080p 纹理上会直接越界。
      */
-    private fun deliverFrame(sv: AndroidMediaCodecHwSolver, ptsMicros: Long) {
+    private fun deliverFrame(lease: NativeWorkerLease, sv: AndroidMediaCodecHwSolver, ptsMicros: Long) {
+        if (lease.isStopRequested || stopped.get() || released.get()) return
         // seek 之后、真正到达目标时刻之前的帧要丢掉：关键帧定位让解码起点早于目标。
         val floor = discardBeforeMicros
         if (floor != Long.MIN_VALUE && ptsMicros != AndroidMediaCodecHwSolver.AV_NOPTS_VALUE &&
@@ -1107,7 +1521,7 @@ internal class FfmpegSession(
             return
         }
 
-        if (stopped.get()) return
+        if (lease.isStopRequested || stopped.get() || released.get()) return
 
         // 原始帧 sink（弹出窗口 / 预览 / 氛围灯）。诊断可开关，和 libvlc 侧一致。
         popoutFrameSink?.let { runCatching { it(spare, ew, eh, FramePixelFormat.BGRA32) } }
@@ -1117,8 +1531,8 @@ internal class FfmpegSession(
         val ptsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
             FrameSurface.SHOW_NOW
         } else {
-                ptsMicros * 1_000L
-            }
+            ptsMicros * 1_000L
+        }
         surface.present(spare, ptsNanos)
         lastFrame.set(System.nanoTime())
 
@@ -1221,23 +1635,73 @@ internal class FfmpegSession(
      *   解码线程正在 `decode()` 里持有 AVCodecContext，提前 free 就是释放后使用。
      */
     private fun stopPipeline(waitForThread: Boolean) {
-        stopped.set(true)
-        liveVideoStop?.set(true)
-        liveVideoStop = null
-        val t = decodeThread
-        if (waitForThread && t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
+        val prevVideo: NativeWorkerLease?
+        val prevAudio: NativeWorkerLease?
+        val prevReplayAudio: NativeWorkerLease?
+        val orphanSolver: AndroidMediaCodecHwSolver?
+        val orphanDemuxer: FfmpegDemuxer?
+        val orphanAudioDemuxer: FfmpegDemuxer?
+        val muxedDec: FfmpegAudioDecoder?
+        val muxedOut: FfmpegAudioOutput?
+
+        synchronized(stateLock) {
+            stopped.set(true)
+            sessionEpoch.incrementAndGet()
+            prevVideo = videoLease
+            videoLease = null
+            decodeThread = null
+            prevAudio = audioLease
+            audioLease = null
+            prevReplayAudio = replayAudioLease
+            replayAudioLease = null
+            audioThread = null
+
+            orphanSolver = if (prevVideo == null) solver else null
+            orphanDemuxer = if (prevVideo == null) demuxer else null
+            orphanAudioDemuxer = if (prevAudio == null) audioDemuxer else null
+            muxedDec = if (prevAudio == null) audioDecoder else null
+            muxedOut = if (prevAudio == null && prevReplayAudio == null) audioOutput else null
+
+            solver = null
+            demuxer = null
+            audioDemuxer = null
+            audioDecoder = null
+            audioOutput = null
+            videoSnapshotMeta = null
         }
-        decodeThread = null
-        // 音频必须先于解封装器释放：解码器持有 codecpar 派生的 AVCodecContext，
-        // 而 demuxer.close() 会关掉 AVFormatContext，两者共享的 stream 描述随之失效。
-        stopAudio()
-        runCatching { solver?.close() }
-        runCatching { demuxer?.close() }
-        runCatching { audioDemuxer?.close() }
-        solver = null
-        demuxer = null
-        audioDemuxer = null
+
+        // 先并行向所有在飞的 I/O 与线程发出中止信号，再逐个等待退出并在退出后释放。
+        activeOpeningDemuxers.forEach { it.requestAbort() }
+        prevVideo?.signalStop()
+        prevAudio?.signalStop()
+        prevReplayAudio?.signalStop()
+        muxedOut?.abort()
+        firstFrameLatch.countDown()
+
+        prevAudio?.let {
+            if (!it.stopAndClose(waitForThread, THREAD_JOIN_TIMEOUT_MS)) {
+                logger.warn("{} audio worker {} outlived join timeout; close deferred to worker exit", debugLabel, it.name)
+            }
+        }
+        prevReplayAudio?.let {
+            if (!it.stopAndClose(waitForThread, THREAD_JOIN_TIMEOUT_MS)) {
+                logger.warn("{} replay audio worker {} outlived join timeout; close deferred to worker exit", debugLabel, it.name)
+            }
+        }
+        prevVideo?.let {
+            if (!it.stopAndClose(waitForThread, THREAD_JOIN_TIMEOUT_MS)) {
+                logger.warn("{} video worker {} outlived join timeout; close deferred to worker exit", debugLabel, it.name)
+            }
+        }
+        if (muxedDec != null || muxedOut != null) {
+            synchronized(muxedAudioLock) {
+                runCatching { muxedDec?.close() }
+                runCatching { muxedOut?.close() }
+            }
+        }
+        runCatching { orphanSolver?.close() }
+        runCatching { orphanDemuxer?.close() }
+        runCatching { orphanAudioDemuxer?.close() }
     }
 
     private fun resetFirstFrameLatch() {
@@ -1249,6 +1713,7 @@ internal class FfmpegSession(
     override fun stop() {
         playing = false
         stopped.set(true)
+        sessionEpoch.incrementAndGet()
         stopIncoming()
         stopPipeline(waitForThread = true)
         surface.clear()
@@ -1260,12 +1725,10 @@ internal class FfmpegSession(
     }
 
     override fun stopNow() {
-        // 语义上是「不再等优雅收尾」，但 native 上下文仍然必须等解码线程退出再释放，
-        // 否则线程会用已释放的 AVCodecContext。区别只在于不刻意清空队列。
-        playing = false
-        stopped.set(true)
-        stopIncoming()
-        stopPipeline(waitForThread = true)
+        // 非阻塞快速中止：绝不在调用线程（可能是渲染/tick 线程）上 join 或释放原生上下文。
+        // 真正的回收交给 controlExecutor 上的 doStop() -> stop() / cleanup()，或由各租约的
+        // onWorkerExit() 在线程退出时完成。
+        signalAllWorkersAbort()
         resetFps()
         replaying = false
         bridgeEdgeNanos = Long.MAX_VALUE
@@ -1274,10 +1737,35 @@ internal class FfmpegSession(
     }
 
     override fun pauseNow() {
-        // 没有独立的解码器暂停接口：停掉管线即可（位置已记在 clock 里）。
-        playing = false
-        stopIncoming()
-        stopPipeline(waitForThread = true)
+        // 非阻塞快速中止，避免 Render/tick 线程被网络 I/O 或 Thread.join 卡死。
+        signalAllWorkersAbort()
+    }
+
+    private fun signalAllWorkersAbort() {
+        val v: NativeWorkerLease?
+        val a: NativeWorkerLease?
+        val ra: NativeWorkerLease?
+        val inc: NativeWorkerLease?
+        val out: FfmpegAudioOutput?
+        synchronized(stateLock) {
+            playing = false
+            stopped.set(true)
+            incomingAborted.set(true)
+            incomingActive = false
+            sessionEpoch.incrementAndGet()
+            v = videoLease
+            a = audioLease
+            ra = replayAudioLease
+            inc = incomingLease
+            out = audioOutput
+        }
+        firstFrameLatch.countDown()
+        activeOpeningDemuxers.forEach { it.requestAbort() }
+        v?.signalStop()
+        a?.signalStop()
+        ra?.signalStop()
+        inc?.signalStop()
+        out?.abort()
     }
 
     private fun resetFps() {
@@ -1365,8 +1853,13 @@ internal class FfmpegSession(
         }
 
         val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
-        if (!dm.open()) {
+        val opened = trackOpening(dm) { dm.open() }
+        if (!opened) {
             logger.warn("{} incoming: demuxer open failed: {}", debugLabel, dm.lastError)
+            dm.close()
+            return
+        }
+        if (released.get() || stopped.get()) {
             dm.close()
             return
         }
@@ -1383,34 +1876,89 @@ internal class FfmpegSession(
             dm.close()
             return
         }
+        if (released.get() || stopped.get()) {
+            sv.close()
+            dm.close()
+            return
+        }
+        val meta = VideoSnapshotMeta(
+            width = dm.videoWidth,
+            height = dm.videoHeight,
+            codecName = FfmpegDemuxer.codecName(dm.videoCodecId),
+            extradata = dm.videoExtradata(),
+        )
 
         // 与 start 相同的 seek \/ 丢弃策略：av_seek_frame 只能定位到目标之前的关键帧，
         // 预热通道也要记住目标时刻，让 deliverIncomingFrame 丢掉到目标之间的那段。
+        val discardFloor: Long
         if (offsetNanos > 0L) {
             val targetMicros = offsetNanos / 1_000L
-            if (dm.seekTo(targetMicros)) {
+            if (trackOpening(dm) { dm.seekTo(targetMicros) }) {
                 sv.flush()
-                incomingDiscardBeforeMicros = targetMicros
+                discardFloor = targetMicros
             } else {
                 logger.warn("{} incoming: seek to {}ns failed", debugLabel, offsetNanos)
-                incomingDiscardBeforeMicros = Long.MIN_VALUE
+                discardFloor = Long.MIN_VALUE
             }
         } else {
-            incomingDiscardBeforeMicros = Long.MIN_VALUE
+            discardFloor = Long.MIN_VALUE
+        }
+        if (released.get() || stopped.get()) {
+            sv.close()
+            dm.close()
+            return
         }
 
-        incomingDemuxer = dm
-        incomingSolver = sv
-        incomingStreamSet = streamSet
-        incomingQuality = lastQuality
-        incomingExpectedW = 0
-        incomingExpectedH = 0
-        incomingHasFrame = false
-        incomingAborted.set(false)
-        incomingSurface.clear()
-        incomingActive = true
+        val lease = NativeWorkerLease(
+            name = "incoming-$debugLabel",
+            onAbort = { dm.requestAbort() },
+            closeResources = {
+                runCatching { sv.close() }
+                runCatching { dm.close() }
+            },
+        )
+        val thread = Thread({
+            try {
+                incomingDecodeLoop(lease, dm, sv)
+            } catch (t: Throwable) {
+                logger.warn("{} incoming decode loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
+                synchronized(stateLock) {
+                    if (incomingLease === lease) incomingActive = false
+                }
+            } finally {
+                lease.onWorkerExit()
+            }
+        }, "MediaPlayer-ffmpeg-incoming-$debugLabel")
+        thread.isDaemon = true
+        lease.attachThread(thread)
 
-        startIncomingDecodeLoop()
+        val installed = synchronized(stateLock) {
+            if (released.get() || stopped.get()) {
+                false
+            } else {
+                incomingDemuxer = dm
+                incomingSolver = sv
+                incomingSnapshotMeta = meta
+                incomingStreamSet = streamSet
+                incomingQuality = lastQuality
+                incomingExpectedW = 0
+                incomingExpectedH = 0
+                incomingDiscardBeforeMicros = discardFloor
+                incomingHasFrame = false
+                incomingAborted.set(false)
+                incomingSurface.clear()
+                incomingLease = lease
+                incomingThread = thread
+                incomingActive = true
+                true
+            }
+        }
+        if (!installed) {
+            sv.close()
+            dm.close()
+            return
+        }
+        thread.start()
 
         logger.info(
             "{} incoming: warming up quality {} ({}x{} decoder {})",
@@ -1418,27 +1966,15 @@ internal class FfmpegSession(
         )
     }
 
-    /** 预热通道的解码线程：与 [decodeLoop] 同构，但只解视频、只进 [incomingSurface]。 */
-    private fun startIncomingDecodeLoop() {
-        val thread = Thread({
-            try {
-                incomingDecodeLoop()
-            } catch (t: Throwable) {
-                logger.warn("{} incoming decode loop threw {}: {}", debugLabel, t::class.simpleName, t.message)
-                stopIncoming()
-            }
-        }, "MediaPlayer-ffmpeg-incoming-$debugLabel")
-        thread.isDaemon = true
-        incomingThread = thread
-        thread.start()
-    }
-
-    private fun incomingDecodeLoop() {
-        val dm = incomingDemuxer ?: return
-        val sv = incomingSolver ?: return
-        while (!incomingAborted.get() && !released.get()) {
+    private fun incomingDecodeLoop(
+        lease: NativeWorkerLease,
+        dm: FfmpegDemuxer,
+        sv: AndroidMediaCodecHwSolver,
+    ) {
+        while (!lease.isStopRequested && !incomingAborted.get() && !released.get()) {
             when (val r = dm.readPacket()) {
                 FfmpegDemuxer.Result.PACKET_READY -> {
+                    if (lease.isStopRequested || incomingAborted.get() || released.get()) return
                     // readPacket() 的 PACKET_READY 一定属于视频流（音频会走 AUDIO_PACKET_READY）。
                     val view = dm.packetView()
                     val size = dm.packetSize()
@@ -1446,20 +1982,24 @@ internal class FfmpegSession(
                     if (view != null) {
                         when (sv.decode(view, size, pts)) {
                             AndroidMediaCodecHwSolver.Result.FRAME_READY ->
-                                deliverIncomingFrame(sv, sv.lastFramePtsMicros)
+                                deliverIncomingFrame(lease, sv, sv.lastFramePtsMicros)
                             AndroidMediaCodecHwSolver.Result.NEED_MORE_INPUT -> Unit
                             AndroidMediaCodecHwSolver.Result.EOF -> {
-                                logger.info("{} incoming reached EOF", debugLabel)
-                                incomingActive = false
+                                if (!lease.isStopRequested) {
+                                    logger.info("{} incoming reached EOF", debugLabel)
+                                    synchronized(stateLock) { if (incomingLease === lease) incomingActive = false }
+                                }
                                 return
                             }
                             AndroidMediaCodecHwSolver.Result.ERROR -> {
-                                logger.warn("{} incoming decode error: {}", debugLabel, sv.lastError)
-                                incomingActive = false
+                                if (!lease.isStopRequested) {
+                                    logger.warn("{} incoming decode error: {}", debugLabel, sv.lastError)
+                                    synchronized(stateLock) { if (incomingLease === lease) incomingActive = false }
+                                }
                                 return
                             }
                             AndroidMediaCodecHwSolver.Result.NOT_OPEN -> {
-                                incomingActive = false
+                                synchronized(stateLock) { if (incomingLease === lease) incomingActive = false }
                                 return
                             }
                         }
@@ -1467,16 +2007,18 @@ internal class FfmpegSession(
                 }
                 FfmpegDemuxer.Result.AUDIO_PACKET_READY -> Unit // 预热通道不出声
                 FfmpegDemuxer.Result.EOF -> {
-                    incomingActive = false
+                    synchronized(stateLock) { if (incomingLease === lease) incomingActive = false }
                     return
                 }
                 FfmpegDemuxer.Result.ERROR -> {
-                    logger.warn("{} incoming demux error: {}", debugLabel, dm.lastError)
-                    incomingActive = false
+                    if (!lease.isStopRequested) {
+                        logger.warn("{} incoming demux error: {}", debugLabel, dm.lastError)
+                    }
+                    synchronized(stateLock) { if (incomingLease === lease) incomingActive = false }
                     return
                 }
                 FfmpegDemuxer.Result.NOT_OPEN -> {
-                    incomingActive = false
+                    synchronized(stateLock) { if (incomingLease === lease) incomingActive = false }
                     return
                 }
             }
@@ -1487,7 +2029,12 @@ internal class FfmpegSession(
      * 预热通道的帧交付：与 [deliverFrame] 相同地缩放 \/ 拷贝，但只进 [incomingSurface]，
      * 且不碰 live 的任何记账（replayRing、firstFrameLatch、fps 统计、外部 sink 都不动）。
      */
-    private fun deliverIncomingFrame(sv: AndroidMediaCodecHwSolver, ptsMicros: Long) {
+    private fun deliverIncomingFrame(
+        lease: NativeWorkerLease,
+        sv: AndroidMediaCodecHwSolver,
+        ptsMicros: Long,
+    ) {
+        if (lease.isStopRequested || incomingAborted.get() || released.get()) return
         val floor = incomingDiscardBeforeMicros
         if (floor != Long.MIN_VALUE && ptsMicros != AndroidMediaCodecHwSolver.AV_NOPTS_VALUE &&
             ptsMicros < floor
@@ -1521,7 +2068,7 @@ internal class FfmpegSession(
             return
         }
 
-        if (incomingAborted.get()) return
+        if (lease.isStopRequested || incomingAborted.get() || released.get()) return
 
         val ptsNanos = if (ptsMicros == AndroidMediaCodecHwSolver.AV_NOPTS_VALUE) {
             FrameSurface.SHOW_NOW
@@ -1537,39 +2084,35 @@ internal class FfmpegSession(
 
     /** 弃掉正在进行的预热通道（不影响 live）：停线程、关 native、清面。 */
     private fun stopIncoming() {
-        incomingAborted.set(true)
-        incomingActive = false
-        val t = incomingThread
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
+        val prevLease: NativeWorkerLease?
+        val orphanSolver: AndroidMediaCodecHwSolver?
+        val orphanDemuxer: FfmpegDemuxer?
+        synchronized(stateLock) {
+            incomingAborted.set(true)
+            incomingActive = false
+            prevLease = incomingLease
+            incomingLease = null
+            incomingThread = null
+            orphanSolver = if (prevLease == null) incomingSolver else null
+            orphanDemuxer = if (prevLease == null) incomingDemuxer else null
+            incomingSolver = null
+            incomingDemuxer = null
+            incomingSnapshotMeta = null
+            incomingStreamSet = null
+            incomingQuality = 0
+            incomingExpectedW = 0
+            incomingExpectedH = 0
+            incomingDiscardBeforeMicros = Long.MIN_VALUE
+            incomingHasFrame = false
         }
-        incomingThread = null
-        runCatching { incomingSolver?.close() }
-        runCatching { incomingDemuxer?.close() }
-        incomingSolver = null
-        incomingDemuxer = null
-        incomingStreamSet = null
-        incomingQuality = 0
-        incomingExpectedW = 0
-        incomingExpectedH = 0
-        incomingHasFrame = false
+        prevLease?.let {
+            if (!it.stopAndClose(waitForThread = true, THREAD_JOIN_TIMEOUT_MS)) {
+                logger.warn("{} incoming worker {} outlived join timeout; close deferred to worker exit", debugLabel, it.name)
+            }
+        }
+        runCatching { orphanSolver?.close() }
+        runCatching { orphanDemuxer?.close() }
         incomingSurface.clear()
-    }
-
-    /** 只停 live 的**视频**解码线程并释放它的 solver \/ demuxer（音轨、时钟、surface 队列不动）。 */
-    private fun stopLiveVideoOnly() {
-        liveVideoStop?.set(true)
-        liveVideoStop = null
-        val t = decodeThread
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(THREAD_JOIN_TIMEOUT_MS) }
-        }
-        decodeThread = null
-        runCatching { solver?.close() }
-        runCatching { demuxer?.close() }
-        solver = null
-        demuxer = null
-        // 不碰 audioDemuxer \/ audioDecoder \/ audioOutput：音频在质量切换中持续播放。
     }
 
     /** 预热通道的 seek 丢弃下限（微秒）；[Long.MIN_VALUE] 表示无下限。 */
@@ -1596,8 +2139,9 @@ internal class FfmpegSession(
      * 因此不会与解码线程争用 native 上下文。
      */
     override fun restartAudio(streamSet: ActiveStreams, offsetNanos: Long, lastQuality: Int): Boolean {
-        if (released.get()) return false
+        if (released.get() || stopped.get()) return false
         val videoDemuxer = demuxer
+        val expectedEpoch = sessionEpoch.get()
         if (videoDemuxer == null) {
             // 还没起播（或已停止）时没有音频通道可换：如实拒绝，让上层回滚元数据。
             logger.warn("{} restartAudio: session not started", debugLabel)
@@ -1620,15 +2164,13 @@ internal class FfmpegSession(
                 return true
             }
             stopAudio()
-            runCatching { audioDemuxer?.close() }
-            audioDemuxer = null
             currentStreamSet = streamSet
             currentOffsetNanos = offsetNanos
             if (videoDemuxer.audioStreamIndex < 0) {
                 logger.warn("{} restartAudio: container has no audio stream, playing silently", debugLabel)
                 return true
             }
-            startAudio(videoDemuxer, offsetNanos)
+            startAudio(videoDemuxer, isSeparateInput = false, offsetNanos, expectedEpoch)
             return audioOutput != null
         }
 
@@ -1643,8 +2185,13 @@ internal class FfmpegSession(
             userAgent = USER_AGENT,
             audioOnly = true,
         )
-        if (!adm.open()) {
+        val opened = trackOpening(adm) { adm.open() }
+        if (!opened) {
             logger.warn("{} restartAudio: audio demuxer open failed: {}", debugLabel, adm.lastError)
+            adm.close()
+            return false
+        }
+        if (released.get() || stopped.get() || sessionEpoch.get() != expectedEpoch) {
             adm.close()
             return false
         }
@@ -1653,20 +2200,21 @@ internal class FfmpegSession(
             adm.close()
             return false
         }
-        if (offsetNanos > 0L && !adm.seekTo(offsetNanos / 1_000L)) {
+        if (offsetNanos > 0L && !trackOpening(adm) { adm.seekTo(offsetNanos / 1_000L) }) {
             logger.warn(
                 "{} restartAudio: audio seek to {}ns failed ({}); starting from the top",
                 debugLabel, offsetNanos, adm.lastError,
             )
         }
+        if (released.get() || stopped.get() || sessionEpoch.get() != expectedEpoch) {
+            adm.close()
+            return false
+        }
 
-        // 换掉旧音频：stopAudio() 会 join 音频线程，再关掉解码器与设备。
-        stopAudio()
-        runCatching { audioDemuxer?.close() }
-        audioDemuxer = adm
+        // 换掉旧音频：startAudio 内部先经 stopAudio() 租约化地安全停掉旧线程并释放旧资源，再装新租约。
         currentStreamSet = streamSet
         currentOffsetNanos = offsetNanos
-        startAudio(adm, offsetNanos)
+        startAudio(adm, isSeparateInput = true, offsetNanos, expectedEpoch)
         if (audioOutput == null) {
             // 设备/解码器打不开：如实失败，让上层把选择回滚到原来那条。
             logger.warn("{} restartAudio: new audio track could not be started", debugLabel)
@@ -1705,7 +2253,7 @@ internal class FfmpegSession(
         val at = parkedPosition
         parked.set(false)
         parkedPosition = -1L
-        val ok = start(streamSet, if (at > 0) at else currentOffsetNanos, currentQuality)
+        val ok = start(streamSet, if (at >= 0L) at else currentOffsetNanos, currentQuality)
         if (!ok) logger.warn("{} resume failed", debugLabel)
     }
 
@@ -1779,17 +2327,16 @@ internal class FfmpegSession(
     // ── 回放（卸载/重现缓存与桥接） ──────────────────────────────────────────
 
     override fun captureVideoCacheSnapshot(): ByteArray? {
-        if (replaying || demuxer == null) return null
-        val dm = demuxer ?: return null
+        if (replaying) return null
+        val meta = videoSnapshotMeta ?: return null
         val ringBytes = replayRing.snapshot() ?: return null
-        val codecName = FfmpegDemuxer.codecName(dm.videoCodecId)
-        if (FfmpegCodec.fromName(codecName) == FfmpegCodec.UNKNOWN) return null
+        if (FfmpegCodec.fromName(meta.codecName) == FfmpegCodec.UNKNOWN) return null
         return runCatching {
             ReplaySnapshot.encode(
-                width = dm.videoWidth,
-                height = dm.videoHeight,
-                codecName = codecName,
-                extradata = dm.videoExtradata(),
+                width = meta.width,
+                height = meta.height,
+                codecName = meta.codecName,
+                extradata = meta.extradata,
                 ringSnapshot = ringBytes,
             )
         }.onFailure { logger.warn("{} capture snapshot failed: {}", debugLabel, it.message) }.getOrNull()
@@ -1823,21 +2370,37 @@ internal class FfmpegSession(
             sv.close()
             return false
         }
-        solver = sv
-        stopped.set(false)
-        parked.set(false)
-        parkedPosition = -1L
-        discardBeforeMicros = Long.MIN_VALUE
-        firstFrameFired = false
-        resetFirstFrameLatch()
-        clock.reset(resume)
-        surface.clear()
-        replaying = true
-        bridgeEdgeNanos = positionNanos
-        currentOffsetNanos = resume
-        startReplayAudio(audioPcm, resume)
-        startReplayDecodeLoop(sv, content)
-        playing = true
+        val replayEpoch: Long
+        synchronized(stateLock) {
+            if (released.get()) {
+                sv.close()
+                return false
+            }
+            replayEpoch = sessionEpoch.incrementAndGet()
+            solver = sv
+            stopped.set(false)
+            parked.set(false)
+            parkedPosition = -1L
+            discardBeforeMicros = Long.MIN_VALUE
+            firstFrameFired = false
+            resetFirstFrameLatch()
+            clock.reset(resume)
+            surface.clear()
+            replaying = true
+            bridgeEdgeNanos = positionNanos
+            currentOffsetNanos = resume
+        }
+        startReplayAudio(audioPcm, resume, replayEpoch)
+        if (!startReplayDecodeLoop(sv, content, replayEpoch)) {
+            stopPipeline(waitForThread = true)
+            replaying = false
+            return false
+        }
+        synchronized(stateLock) {
+            if (!stopped.get() && !released.get() && sessionEpoch.get() == replayEpoch) {
+                playing = true
+            }
+        }
 
         val got = try {
             firstFrameLatch.await(FIRST_FRAME_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -1845,8 +2408,12 @@ internal class FfmpegSession(
             Thread.currentThread().interrupt()
             false
         }
-        if (!got) {
-            logger.error("{} replay first frame timeout ({}ms)", debugLabel, FIRST_FRAME_TIMEOUT_MS)
+        val succeeded = got && firstFrameFired && !stopped.get() && !released.get() &&
+            sessionEpoch.get() == replayEpoch
+        if (!succeeded) {
+            if (!got) {
+                logger.error("{} replay first frame timeout ({}ms)", debugLabel, FIRST_FRAME_TIMEOUT_MS)
+            }
             stopPipeline(waitForThread = true)
             replaying = false
             return false
@@ -1870,8 +2437,13 @@ internal class FfmpegSession(
             return false
         }
         val dm = FfmpegDemuxer(safeUrl, referer = refererFor(safeUrl), userAgent = USER_AGENT)
-        if (!dm.open()) {
+        val opened = trackOpening(dm) { dm.open() }
+        if (!opened) {
             logger.warn("{} bridge: live demuxer open failed: {}", debugLabel, dm.lastError)
+            dm.close()
+            return false
+        }
+        if (released.get()) {
             dm.close()
             return false
         }
@@ -1887,14 +2459,37 @@ internal class FfmpegSession(
             dm.close()
             return false
         }
+        if (released.get()) {
+            sv.close()
+            dm.close()
+            return false
+        }
+        val meta = VideoSnapshotMeta(
+            width = dm.videoWidth,
+            height = dm.videoHeight,
+            codecName = FfmpegDemuxer.codecName(dm.videoCodecId),
+            extradata = dm.videoExtradata(),
+        )
 
         // 先停回放线程：它持有旧的 solver，替换前必须让它退出。
         stopIncoming()
         stopPipeline(waitForThread = true)
 
+        val attachEpoch: Long
+        synchronized(stateLock) {
+            if (released.get()) {
+                sv.close()
+                dm.close()
+                return false
+            }
+            attachEpoch = sessionEpoch.incrementAndGet()
+            stopped.set(false)
+            parked.set(false)
+        }
+
         if (liveOffsetNanos > 0L) {
             val targetMicros = liveOffsetNanos / 1_000L
-            if (dm.seekTo(targetMicros)) {
+            if (trackOpening(dm) { dm.seekTo(targetMicros) }) {
                 sv.flush()
                 discardBeforeMicros = targetMicros
             } else {
@@ -1904,22 +2499,43 @@ internal class FfmpegSession(
         } else {
             discardBeforeMicros = Long.MIN_VALUE
         }
+        if (released.get() || stopped.get() || sessionEpoch.get() != attachEpoch) {
+            sv.close()
+            dm.close()
+            return false
+        }
 
-        demuxer = dm
-        solver = sv
-        currentStreamSet = streamSet
-        currentOffsetNanos = liveOffsetNanos
-        currentQuality = lastQuality
-        playing = true
-        stopped.set(false)
-        parked.set(false)
-        // 桥接进行中：保存进度时取直播边沿，而不是回放画面的旧位置。
-        bridgeEdgeNanos = liveOffsetNanos
-        replaying = false
+        val (audioDm, isSeparateAudio) = resolveAudioSource(streamSet, dm, liveOffsetNanos, attachEpoch)
+        val installed = synchronized(stateLock) {
+            if (released.get() || stopped.get() || sessionEpoch.get() != attachEpoch) {
+                false
+            } else {
+                demuxer = dm
+                solver = sv
+                videoSnapshotMeta = meta
+                currentStreamSet = streamSet
+                currentOffsetNanos = liveOffsetNanos
+                currentQuality = lastQuality
+                playing = true
+                // 桥接进行中：保存进度时取直播边沿，而不是回放画面的旧位置。
+                bridgeEdgeNanos = liveOffsetNanos
+                replaying = false
+                true
+            }
+        }
+        if (!installed) {
+            if (isSeparateAudio) runCatching { audioDm.close() }
+            sv.close()
+            dm.close()
+            return false
+        }
 
         // 音频换回直播源（回放阶段是灌入的缓存 PCM）。
-        startAudio(resolveAudioSource(streamSet, dm, liveOffsetNanos), liveOffsetNanos)
-        startDecodeLoop()
+        startAudio(audioDm, isSeparateAudio, liveOffsetNanos, attachEpoch)
+        if (!startDecodeLoop(dm, sv, attachEpoch)) {
+            stopPipeline(waitForThread = true)
+            return false
+        }
         logger.info(
             "{} bridge: live attached at {}ns (replay bridge released)",
             debugLabel, liveOffsetNanos / 1_000_000L,
@@ -1931,11 +2547,14 @@ internal class FfmpegSession(
 
     override fun cleanup() {
         if (!released.compareAndSet(false, true)) return
-        playing = false
-        stopped.set(true)
-        parked.set(false)
-        replaying = false
-        bridgeEdgeNanos = Long.MAX_VALUE
+        synchronized(stateLock) {
+            playing = false
+            stopped.set(true)
+            parked.set(false)
+            replaying = false
+            bridgeEdgeNanos = Long.MAX_VALUE
+            sessionEpoch.incrementAndGet()
+        }
         stopIncoming()
         stopPipeline(waitForThread = true)
         replayRing.clear()
@@ -1959,6 +2578,9 @@ internal class FfmpegSession(
 
         /** 解码线程退出等待上限，防止 join 把控制线程永久挂住。 */
         const val THREAD_JOIN_TIMEOUT_MS = 5_000L
+
+        /** 渲染线程在 promoteIncoming 等待预热线程退出的上限。 */
+        const val PROMOTE_JOIN_TIMEOUT_MS = 2_000L
 
         /** 显示时刻选择的容差（40ms ≈ 25fps）。 */
         const val DISPLAY_SYNC_FRAME_NS = 40_000_000L
