@@ -1563,6 +1563,20 @@ offline on the missing Loom plugin.
   `libjniavutil.so` is loaded from its own cache dir and its `RUNPATH=$ORIGIN` cannot see the downloaded
   `libavutil.so.60`, so the load still dies with `libavutil.so.60: cannot open shared object file`.
   Keeping the shims in the same directory as the FFmpeg libraries is what makes the load succeed.
+- Android's runtime archive ships the FFmpeg libraries **unversioned** (`libavutil.so`, SONAME matching),
+  unlike Linux (`libavutil.so.60`) and macOS (`libavutil.60.dylib`). `FfmpegNatives.register(dir)` therefore
+  aliases each unversioned key to the versioned `platform.link` key the bytedeco presets request
+  (`avutil@.60`, `avcodec@.62`, `avformat@.62`, `avdevice@.62`, `avfilter@.11`, `swresample@.6`, `swscale@.9`);
+  without it JavaCPP preloads miss, `libjniavutil.so`'s `DT_NEEDED libavutil.so` cannot resolve, and Loader's
+  fallback to `System.loadLibrary("jniavutil")` logs "no jniavutil in java.library.path" even though the shim
+  sits right next to the FFmpeg libraries. The alias table is pinned by `FfmpegNativesKeyTest`.
+- The Linux runtime archive from `native/ffmpeg/build.sh` carries **full-version** ELF files
+  (`libavutil.so.60.26.102`, `libavcodec.so.62.28.102`, ...; `find -type f` skips the `.so.60` symlinks).
+  `libraryKey` maps those to `avutil@.60.26.102`, which is not a key the presets ask for, so
+  `abiAliasFor` also folds a full-version FFmpeg key back to its major-version `platform.link` key
+  (`avutil@.60`). The soname inside the full-version file is `libavutil.so.60`, so once JavaCPP has loaded it
+  the JNI shims resolve their `DT_NEEDED` entries. macOS archives use `libavutil.60.dylib` (major only) and
+  Windows `avutil-60.dll`, so they need no such alias.
 - Shadow's `META-INF/maven/**` exclusion was narrowed to `META-INF/maven/**/pom.xml` so bytedeco's
   `pom.properties` survive; without them JavaCPP logs `Version of org.bytedeco:ffmpeg could not be found.`
   to stderr on every start (harmless, but noisy).

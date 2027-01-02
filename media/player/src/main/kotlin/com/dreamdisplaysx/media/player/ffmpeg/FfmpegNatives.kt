@@ -67,6 +67,24 @@ internal object FfmpegNatives {
     )
 
     /**
+     * Versioned `platform.link` keys the bytedeco presets ask JavaCPP for (the
+     * FFmpeg 8.1.2 / JavaCPP 1.5.14 ABI). Android's runtime archive ships the
+     * FFmpeg libraries unversioned (`libavutil.so`), so the unversioned key has
+     * to be aliased to the versioned spelling too; otherwise JavaCPP never
+     * loads the FFmpeg objects and the JNI shim's `DT_NEEDED libavutil.so`
+     * fails to resolve, surfacing as "no jniavutil in java.library.path".
+     */
+    private val FFMPEG_VERSIONED_LINK_ALIASES = mapOf(
+        "avutil" to "avutil@.60",
+        "avcodec" to "avcodec@.62",
+        "avformat" to "avformat@.62",
+        "avdevice" to "avdevice@.62",
+        "avfilter" to "avfilter@.11",
+        "swresample" to "swresample@.6",
+        "swscale" to "swscale@.9",
+    )
+
+    /**
      * Registers the downloaded runtime with JavaCPP, once.
      *
      * Returns `true` when a runtime directory was found and at least one library
@@ -158,6 +176,7 @@ internal object FfmpegNatives {
             val key = libraryKey(file.name) ?: continue
             val urls = arrayOf(file.toURI().toURL())
             found[key] = urls
+            abiAliasFor(key)?.let { alias -> found[alias] = urls }
             // Windows presets preload the DLL stem (e.g. avutil-60), while
             // platform.link uses the versioned key (avutil@.60).
             if (file.name.endsWith(".dll")) {
@@ -185,6 +204,27 @@ internal object FfmpegNatives {
             name.contains(".so") -> keyForElf(name)
             else -> null
         }
+    }
+
+    /**
+     * Versioned JavaCPP link key for an FFmpeg library key, or `null` when [key]
+     * needs no alias.
+     *
+     * Handles two archive layouts this project consumes:
+     * - Android ships unversioned files (`libavutil.so`) -> key `avutil` -> alias `avutil@.60`
+     * - Linux source builds ship full-version files (`libavutil.so.60.26.102`, the
+     *   `.so.60` symlink is not copied) -> key `avutil@.60.26.102` -> alias `avutil@.60`
+     *
+     * The JavaCPP presets always link by the major-version key (`avutil@.60`).
+     */
+    internal fun abiAliasFor(key: String): String? {
+        FFMPEG_VERSIONED_LINK_ALIASES[key]?.let { return it }
+        val at = key.indexOf('@')
+        if (at <= 0) return null
+        val target = FFMPEG_VERSIONED_LINK_ALIASES[key.substring(0, at)] ?: return null
+        val major = target.substringAfter('@') // ".60"
+        val suffix = key.substring(at + 1)     // ".60.26.102"
+        return if (suffix == major) null else if (suffix.startsWith("$major.")) target else null
     }
 
     /** `libjniavutil.so` -> `jniavutil`, `libavcodec.so.62` -> `avcodec@.62`. */

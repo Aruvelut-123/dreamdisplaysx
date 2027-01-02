@@ -141,4 +141,47 @@ class FfmpegNativesKeyTest {
         assertNull(FfmpegNatives.bundledJniShimResource("windows-x86_64", "jniavutil"))
         assertNull(FfmpegNatives.bundledJniShimResource("windows-arm64", "jniavcodec"))
     }
+
+    // ── Android unversioned runtime libraries ───────────────────────────────
+
+    @Test
+    fun `unversioned FFmpeg libraries also register their versioned JavaCPP link names`() {
+        // Android's runtime archive contains libavutil.so (no .60 suffix), but
+        // the presets look up avutil@.60; without the alias JavaCPP never loads
+        // the FFmpeg object and the JNI shim cannot resolve DT_NEEDED libavutil.so.
+        assertEquals("avutil@.60", FfmpegNatives.abiAliasFor("avutil"))
+        assertEquals("avcodec@.62", FfmpegNatives.abiAliasFor("avcodec"))
+        assertEquals("avformat@.62", FfmpegNatives.abiAliasFor("avformat"))
+        assertEquals("avdevice@.62", FfmpegNatives.abiAliasFor("avdevice"))
+        assertEquals("avfilter@.11", FfmpegNatives.abiAliasFor("avfilter"))
+        assertEquals("swresample@.6", FfmpegNatives.abiAliasFor("swresample"))
+        assertEquals("swscale@.9", FfmpegNatives.abiAliasFor("swscale"))
+    }
+
+    @Test
+    fun `versioned FFmpeg keys and JavaCPP shims have no link alias`() {
+        assertNull(FfmpegNatives.abiAliasFor("avutil@.60"))
+        assertNull(FfmpegNatives.abiAliasFor("jniavutil"))
+        assertNull(FfmpegNatives.abiAliasFor("jnijavacpp"))
+    }
+
+    @Test
+    fun `full version ELF keys from the Linux runtime archive alias to the major ABI key`() {
+        // The Linux release archive carries libavutil.so.60.26.102 (full version,
+        // no .so.60 symlink), while the presets ask for avutil@.60.
+        assertEquals("avutil@.60", FfmpegNatives.abiAliasFor("avutil@.60.26.102"))
+        assertEquals("avcodec@.62", FfmpegNatives.abiAliasFor("avcodec@.62.28.102"))
+        assertEquals("avformat@.62", FfmpegNatives.abiAliasFor("avformat@.62.12.102"))
+        assertEquals("avdevice@.62", FfmpegNatives.abiAliasFor("avdevice@.62.3.102"))
+        assertEquals("avfilter@.11", FfmpegNatives.abiAliasFor("avfilter@.11.14.102"))
+        assertEquals("swresample@.6", FfmpegNatives.abiAliasFor("swresample@.6.3.102"))
+        assertEquals("swscale@.9", FfmpegNatives.abiAliasFor("swscale@.9.5.102"))
+    }
+
+    @Test
+    fun `unrelated or mismatched versioned libraries get no link alias`() {
+        assertNull(FfmpegNatives.abiAliasFor("avutil@.61.0.0"))
+        assertNull(FfmpegNatives.abiAliasFor("avutil@.60foo"))
+        assertNull(FfmpegNatives.abiAliasFor("sqlite@.3"))
+    }
 }
